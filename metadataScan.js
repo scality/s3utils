@@ -170,8 +170,6 @@ function logProgress(message) {
     });
 }
 
-setInterval(() => logProgress('progress update'), config.logProgressInterval * 1000);
-
 function httpRequest(method, url, cb) {
     const cbOnce = jsutil.once(cb);
     const urlObj = new URL(url);
@@ -619,6 +617,7 @@ function getExitCode(scanStatus) {
  * @return {undefined}
  */
 function main(cb) {
+    const progressTimer = setInterval(() => logProgress('progress update'), config.logProgressInterval * 1000);
     async.series(
         [
             done => {
@@ -651,6 +650,10 @@ function main(cb) {
             },
         ],
         err => {
+            // release resources that would keep the process alive
+            clearInterval(progressTimer);
+            httpAgent.destroy();
+
             if (err instanceof UsageError) {
                 return cb(err);
             }
