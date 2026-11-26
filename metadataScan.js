@@ -74,6 +74,18 @@ Backward compatibility with the legacy script name:
 class UsageError extends Error {}
 
 /**
+ * Error caused by the scan being aborted through its abort signal
+ *
+ * It is not retried, so that it propagates through the scan
+ * functions and stops further processing.
+ */
+class AbortedError extends Error {
+    constructor() {
+        super('scan aborted');
+    }
+}
+
+/**
  * Create the status of a scan, with all counters set to zero
  *
  * @return {object} - scan status
@@ -99,15 +111,20 @@ function createScanStatus() {
  *
  * @param {object} config - scan configuration, see getConfig()
  * @param {werelogs.Logger} log - logger
+ * @param {AbortSignal} [signal] - signal to abort the scan
  * @return {object} - scan context, passed to all scan functions
  */
-function createScanContext(config, log) {
+function createScanContext(config, log, signal) {
+    const httpAgent = new httpArsn.Agent({
+        keepAlive: true,
+    });
     const ctx = {
         config,
         log,
-        httpAgent: new httpArsn.Agent({
-            keepAlive: true,
-        }),
+        signal,
+        httpAgent,
+        // options passed to httpRequest()
+        requestOptions: { agent: httpAgent, signal },
         status: createScanStatus(),
         remainingBuckets: config.buckets || [],
         sproxydAlias: undefined,
@@ -180,8 +197,76 @@ function logProgress(ctx, message) {
     });
 }
 
-function httpRequest(agent, method, url, cb) {
-    const cbOnce = jsutil.once(cb);
+/**
+ * Wrap a callback so that it gets called with an AbortedError if the
+ * scan gets aborted before the operation completes
+ *
+ * @param {object} ctx - scan context
+ * @param {function} stopOperation - called when the scan gets aborted
+ * before completion, to stop the ongoing operation
+ * @param {function} cb - callback(err, ...args): called once, with an
+ * AbortedError if the scan got aborted, otherwise with the arguments
+ * passed to the returned function
+ * @return {function} - callback to invoke when the operation completes
+ */
+function abortableCallback(ctx, stopOperation, cb) {
+    const { signal } = ctx;
+    const done = jsutil.once((...args) => {
+        if (signal) {
+            signal.removeEventListener('abort', onAbort);
+        }
+        cb(...args);
+    });
+    function onAbort() {
+        stopOperation();
+        done(new AbortedError());
+    }
+    if (signal) {
+        if (signal.aborted) {
+            process.nextTick(onAbort);
+        } else {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+    }
+    return done;
+}
+
+/**
+ * Wait for an event to be emitted, unless the scan gets aborted first
+ *
+ * @param {object} ctx - scan context
+ * @param {EventEmitter} emitter - emitter of the event
+ * @param {string} event - event name, must be emitted without
+ * arguments (e.g. "drain" or "finish"), as they would be passed to cb
+ * @param {function} cb - callback(err): err is an AbortedError if
+ * the scan got aborted before the event was emitted
+ * @return {undefined}
+ */
+function waitForEvent(ctx, emitter, event, cb) {
+    const done = abortableCallback(ctx, () => emitter.off(event, done), cb);
+    emitter.once(event, done);
+}
+
+/**
+ * Send an HTTP request and read its response body
+ *
+ * @param {object} options - request options
+ * @param {http.Agent} options.agent - HTTP agent
+ * @param {AbortSignal} [options.signal] - signal aborting the request
+ * @param {string} method - HTTP method
+ * @param {string} url - request URL
+ * @param {function} cb - callback(err, res): err is an AbortedError
+ * if the request got aborted by the signal; res.body holds the
+ * response body, except for HEAD requests
+ * @return {undefined}
+ */
+function httpRequest({ agent, signal }, method, url, cb) {
+    const cbOnce = jsutil.once((err, res) => {
+        if (err && signal && signal.aborted) {
+            return cb(new AbortedError());
+        }
+        return cb(err, res);
+    });
     const urlObj = new URL(url);
     const req = http.request(
         {
@@ -190,6 +275,7 @@ function httpRequest(agent, method, url, cb) {
             path: `${urlObj.pathname}${urlObj.search}`,
             method,
             agent,
+            signal,
         },
         res => {
             if (method === 'HEAD') {
@@ -215,7 +301,7 @@ function httpRequest(agent, method, url, cb) {
 
 function getSproxydAlias(ctx, cb) {
     const url = `http://${ctx.config.sproxydHostport}/.conf`;
-    httpRequest(ctx.httpAgent, 'GET', url, (err, res) => {
+    httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -237,7 +323,7 @@ function raftSessionsToBuckets(ctx, cb) {
         rsList,
         (rs, done) => {
             const url = `http://${ctx.config.bucketdHostport}/_/raft_sessions/${rs}/bucket`;
-            httpRequest(ctx.httpAgent, 'GET', url, (err, res) => {
+            httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
                 if (err) {
                     return cb(err);
                 }
@@ -260,7 +346,7 @@ function fetchObjectLocations(ctx, bucket, objectKey, cb) {
         Bucket: bucket,
         Key: objectKey,
     });
-    httpRequest(ctx.httpAgent, 'GET', url, (err, res) => {
+    httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -282,7 +368,11 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
     let keyMissing = false;
     let dupKey = false;
 
-    const onComplete = () => {
+    const onComplete = err => {
+        if (err) {
+            // only an AbortedError is passed here
+            return cb(err);
+        }
         status.objectsScanned += 1;
         if (keyError) {
             status.objectsErrors += 1;
@@ -323,7 +413,10 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
         (loc, locDone) => {
             // existence check
             const sproxydUrl = `http://${config.sproxydHostport}/${ctx.sproxydAlias}/${loc.key}`;
-            httpRequest(ctx.httpAgent, 'HEAD', sproxydUrl, (err, res) => {
+            httpRequest(ctx.requestOptions, 'HEAD', sproxydUrl, (err, res) => {
+                if (err instanceof AbortedError) {
+                    return locDone(err);
+                }
                 if (err) {
                     log.error('sproxyd check error', {
                         objectUrl,
@@ -350,7 +443,7 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
                         sproxydKey: loc.key,
                     });
                 }
-                locDone();
+                return locDone();
             });
         },
         onComplete,
@@ -360,6 +453,9 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
 function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
     const objectUrl = getObjectURL(bucket, itemKey);
     return fetchObjectLocations(ctx, bucket, itemKey, (err, locations) => {
+        if (err instanceof AbortedError) {
+            return cb(err);
+        }
         if (err) {
             ctx.log.error('error fetching object locations array', {
                 objectUrl,
@@ -369,7 +465,12 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
             ctx.status.objectsErrors += 1;
             return cb();
         }
-        return checkSproxydKeys(ctx, objectUrl, locations, () => cb(locations));
+        return checkSproxydKeys(ctx, objectUrl, locations, checkErr => {
+            if (checkErr) {
+                return cb(checkErr);
+            }
+            return cb(null, locations);
+        });
     });
 }
 
@@ -380,7 +481,7 @@ function listBucketIter(ctx, bucket, cb) {
         MaxKeys: config.listingLimit,
         KeyMarker: status.KeyMarker,
     });
-    httpRequest(ctx.httpAgent, 'GET', url, (err, res) => {
+    httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -485,11 +586,17 @@ function listBucketIter(ctx, bucket, cb) {
                 // result, we need to fetch the locations array from
                 // bucketd explicitly in this case
                 if (md.location) {
-                    return checkSproxydKeys(ctx, objectUrl, md.location, () => {
-                        itemDone(null, { key: digestKey, value: item.value });
+                    return checkSproxydKeys(ctx, objectUrl, md.location, checkErr => {
+                        if (checkErr) {
+                            return itemDone(checkErr);
+                        }
+                        return itemDone(null, { key: digestKey, value: item.value });
                     });
                 }
-                return fetchAndCheckObject(ctx, bucket, item.key, location => {
+                return fetchAndCheckObject(ctx, bucket, item.key, (checkErr, location) => {
+                    if (checkErr) {
+                        return itemDone(checkErr);
+                    }
                     if (location && digestsStream) {
                         // thanks to preservation of JS object attribute
                         // order, we can attach the locations array and
@@ -497,14 +604,17 @@ function listBucketIter(ctx, bucket, cb) {
                         // stored in the DB on disk. This is needed for
                         // the block digests to have a chance to match.
                         const fullMdBlob = JSON.stringify(Object.assign(md, { location }));
-                        itemDone(null, { key: digestKey, value: fullMdBlob });
-                    } else {
-                        // if there was an error fetching locations, just ignore the entry
-                        itemDone();
+                        return itemDone(null, { key: digestKey, value: fullMdBlob });
                     }
+                    // if there was an error fetching locations, just ignore the entry
+                    return itemDone();
                 });
             },
-            (_, items) => {
+            (itemsErr, items) => {
+                if (itemsErr) {
+                    // only an AbortedError is passed here
+                    return cb(itemsErr);
+                }
                 if (IsTruncated) {
                     status.KeyMarker = Contents[Contents.length - 1].key;
                 }
@@ -517,10 +627,9 @@ function listBucketIter(ctx, bucket, cb) {
                     });
                 }
                 if (digestsStream && digestsStream.writableNeedDrain) {
-                    digestsStream.once('drain', () => cb(null, IsTruncated));
-                } else {
-                    cb(null, IsTruncated);
+                    return waitForEvent(ctx, digestsStream, 'drain', drainErr => cb(drainErr, IsTruncated));
                 }
+                return cb(null, IsTruncated);
             },
         );
     });
@@ -533,16 +642,30 @@ function listBucket(ctx, bucket, cb) {
 
     logProgress(ctx, 'start scanning bucket');
     async.doWhilst(
-        done => async.retry({ times: 100, interval: 5000 }, _done => listBucketIter(ctx, bucket, _done), done),
+        done =>
+            async.retry(
+                {
+                    times: 100,
+                    interval: 5000,
+                    errorFilter: err => !(err instanceof AbortedError),
+                },
+                _done => listBucketIter(ctx, bucket, _done),
+                done,
+            ),
         async IsTruncated => IsTruncated,
         err => {
+            if (err instanceof AbortedError) {
+                // keep the scan position in the status, as the
+                // last status logged when stopping the scan
+                return cb(err);
+            }
             ctx.status.bucketInProgress = null;
             ctx.status.KeyMarker = '';
             if (ctx.digestsStream) {
                 // flush the digests stream to output the last bucket block
                 ctx.digestsStream.flush();
             }
-            cb(err);
+            return cb(err);
         },
     );
 }
@@ -552,8 +675,17 @@ function consumeStdin(ctx, cb) {
     ctx.findDuplicateSproxydKeys = new FindDuplicateSproxydKeys(DUPLICATE_KEYS_WINDOW_SIZE);
 
     const itemStream = process.stdin.pipe(jsonStream.parse());
+    const done = abortableCallback(
+        ctx,
+        () => {
+            process.stdin.unpipe(itemStream);
+            itemStream.destroy();
+        },
+        cb,
+    );
     let nParallel = 0;
     let streamDone = false;
+
     itemStream
         .on('data', item => {
             if (!item.bucket) {
@@ -568,28 +700,35 @@ function consumeStdin(ctx, cb) {
             if (nParallel === config.workers) {
                 itemStream.pause();
             }
-            return fetchAndCheckObject(ctx, item.bucket, item.key, () => {
+            return fetchAndCheckObject(ctx, item.bucket, item.key, err => {
+                if (err) {
+                    // only an AbortedError is passed here, the abort
+                    // signal listener has already stopped the stream
+                    return done(err);
+                }
                 if (nParallel === config.workers) {
                     itemStream.resume();
                 }
                 --nParallel;
                 if (nParallel === 0 && streamDone) {
-                    cb();
+                    done();
                 }
+                return undefined;
             });
         })
         .on('end', () => {
             streamDone = true;
             if (nParallel === 0) {
-                cb();
+                done();
             }
         })
         .on('error', err => {
             log.error('error parsing JSON input', {
                 error: err.message,
             });
-            return cb(err);
+            done(err);
         });
+    return undefined;
 }
 
 /**
@@ -625,14 +764,15 @@ function getExitCode(scanStatus) {
  *
  * @param {object} ctx - scan context, see createScanContext()
  * @param {function} cb - callback(err, exitCode): err is a
- * UsageError for invalid options, or another error if the scan could
- * not complete; exitCode is the process exit code reflecting the
- * scan results, see getExitCode()
+ * UsageError for invalid options, an AbortedError if the scan was
+ * aborted through ctx.signal, or another error if the scan could not
+ * complete; exitCode is the process exit code reflecting the scan
+ * results, see getExitCode()
  * @return {undefined}
  */
 function main(ctx, cb) {
     const { config } = ctx;
-    const progressTimer = setInterval(() => logProgress(ctx, 'progress update'), config.logProgressInterval * 1000);
+    ctx.progressTimer = setInterval(() => logProgress(ctx, 'progress update'), config.logProgressInterval * 1000);
     async.series(
         [
             done => {
@@ -660,20 +800,18 @@ function main(ctx, cb) {
                 );
             },
             done => {
-                if (ctx.digestsStream) {
-                    ctx.digestsStream.end();
-                    ctx.levelStream.on('finish', done);
-                } else {
-                    done();
+                if (!ctx.digestsStream) {
+                    return done();
                 }
+                ctx.digestsStream.end();
+                return waitForEvent(ctx, ctx.levelStream, 'finish', done);
             },
         ],
         err => {
-            // release resources that would keep the process alive
-            clearInterval(progressTimer);
-            ctx.httpAgent.destroy();
+            releaseResources(ctx);
 
-            if (err instanceof UsageError) {
+            // the last status of an aborted scan is logged by stop()
+            if (err instanceof UsageError || err instanceof AbortedError) {
                 return cb(err);
             }
             if (err) {
@@ -689,50 +827,135 @@ function main(ctx, cb) {
     );
 }
 
+/**
+ * Release the resources that would keep the process alive
+ *
+ * @param {object} ctx - scan context
+ * @return {undefined}
+ */
+function releaseResources(ctx) {
+    clearInterval(ctx.progressTimer);
+    ctx.httpAgent.destroy();
+}
+
+/**
+ * Stop a running scan, logging its last status
+ *
+ * Called when ctx.signal is aborted: in-flight requests are aborted
+ * by the signal, and the scan functions stop with an AbortedError.
+ * The scan is not meant to be resumed afterwards.
+ *
+ * @param {object} ctx - scan context
+ * @return {undefined}
+ */
 function stop(ctx) {
     if (ctx.digestsStream) {
         ctx.digestsStream.destroy();
     }
     ctx.log.info('stopping execution');
     logProgress(ctx, 'last status');
-    process.exit(0);
+    releaseResources(ctx);
+}
+
+/**
+ * Scan the metadata of objects, see USAGE for details
+ *
+ * @param {object} params - parameters
+ * @param {string[]} [params.argv] - command-line arguments,
+ * including the node executable and script path (e.g. process.argv)
+ * @param {object} [params.env] - environment variables
+ * (e.g. process.env)
+ * @param {AbortSignal} [params.signal] - signal to stop the scan:
+ * when aborted, the scan logs its last status and the returned
+ * promise is rejected with the abort reason once the scan has
+ * stopped
+ * @return {Promise<object>} - resolves with { status, exitCode }
+ * when the scan completes, where "status" holds the scan counters
+ * and "exitCode" is the process exit code reflecting the scan
+ * results (see getExitCode()); rejects with a UsageError on invalid
+ * options, or with another error if the scan could not complete
+ */
+function metadataScan({ argv = [], env = {}, signal } = {}) {
+    return new Promise((resolve, reject) => {
+        if (signal && signal.aborted) {
+            return reject(signal.reason);
+        }
+        let config;
+        try {
+            config = getConfig({ env, argv });
+        } catch (err) {
+            return reject(new UsageError(err.message));
+        }
+        const log = new Logger('s3utils:metadataScan');
+        let ctx;
+        try {
+            ctx = createScanContext(config, log, signal);
+        } catch (err) {
+            log.error('error initializing scan', {
+                error: { message: err.message },
+            });
+            return reject(err);
+        }
+        // registered before any other abort listener from the scan
+        // functions, so that the last status is logged first
+        const onAbort = () => stop(ctx);
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        return main(ctx, (err, exitCode) => {
+            if (signal) {
+                signal.removeEventListener('abort', onAbort);
+            }
+            if (err instanceof AbortedError) {
+                return reject(signal.reason);
+            }
+            if (err) {
+                return reject(err);
+            }
+            return resolve({ status: ctx.status, exitCode });
+        });
+    });
 }
 
 // Run the scan and wire up signal handlers only when this file is launched
 // as a CLI. Skip both when a test requires the file as a module — otherwise
 // the SIGINT / SIGTERM handlers would register against the Jest worker
-// process and `stop()` could silently exit it on signal (which would mask
-// CI timeouts as passing runs).
+// process and silently exit it on signal (which would mask CI timeouts as
+// passing runs).
 if (require.main === module) {
-    const argv = process.argv;
-    if (isHelpRequested(argv.slice(2))) {
+    if (isHelpRequested(process.argv.slice(2))) {
         console.log(USAGE);
         process.exit(0);
     }
-
-    let config;
-    try {
-        config = getConfig({ env: process.env, argv });
-    } catch (err) {
-        console.error(`ERROR: ${err.message}`);
-        console.error(USAGE);
-        process.exit(1);
-    }
-
-    const ctx = createScanContext(config, new Logger('s3utils:metadataScan'));
-    main(ctx, (err, exitCode) => {
-        if (err instanceof UsageError) {
-            console.error(`ERROR: ${err.message}`);
-            console.error(USAGE);
-        }
-        process.exit(err ? 1 : exitCode);
-    });
+    const abortController = new AbortController();
     for (const signal of ['SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGTERM']) {
-        process.on(signal, () => stop(ctx));
+        process.on(signal, () => {
+            // abort listeners run synchronously, so the last status
+            // is logged before exiting
+            abortController.abort();
+            process.exit(0);
+        });
     }
+    metadataScan({
+        argv: process.argv,
+        env: process.env,
+        signal: abortController.signal,
+    }).then(
+        ({ exitCode }) => process.exit(exitCode),
+        err => {
+            if (err instanceof UsageError) {
+                console.error(`ERROR: ${err.message}`);
+                console.error(USAGE);
+            }
+            process.exit(1);
+        },
+    );
 }
 
 module.exports = {
+    metadataScan,
+    UsageError,
+    AbortedError,
     httpRequest,
     createScanStatus,
     logProgress,
