@@ -705,6 +705,27 @@ describe('metadataScan', () => {
             });
         });
 
+        it('should count an object both with missing keys and with errors', async () => {
+            const [key1, missingKey, failingKey] = newSproxydKeys(3);
+            fakeSproxyd.missingKeys.add(missingKey);
+            fakeSproxyd.failingKeys.add(failingKey);
+            const bucket = await setupBucket({
+                object: objectMD([key1, missingKey, failingKey]),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            // missing keys take precedence in the exit code
+            expect(exitCode).toBe(101);
+            expect(status).toMatchObject({
+                objectsScanned: 1,
+                objectsWithMissingKeys: 1,
+                objectsErrors: 1,
+            });
+            expect(findLogs(logs, 'sproxyd check reported missing key')).toHaveLength(1);
+            expect(findLogs(logs, 'sproxyd check returned HTTP error')).toHaveLength(1);
+        });
+
         it('should check the fetched locations of objects trimmed from the listing', async () => {
             const bigObjectKeys = newSproxydKeys(200);
             fakeSproxyd.missingKeys.add(bigObjectKeys[123]);
