@@ -1,5 +1,10 @@
 const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { PassThrough, Readable } = require('stream');
+
+const { ClassicLevel } = require('classic-level');
 
 const { metadataScan, UsageError } = require('../../metadataScan');
 const {
@@ -639,6 +644,134 @@ describe('metadataScan', () => {
             await expect(runScan(['--buckets', bucket, '--check-missing-sproxyd-keys'])).rejects.toThrow(
                 /\/\.conf returned status 500/,
             );
+        });
+    });
+
+    describe('listing digests', () => {
+        let tmpDir;
+        let digestsDir;
+
+        beforeEach(() => {
+            tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'metadataScan-digests-'));
+            digestsDir = path.join(tmpDir, 'digests');
+        });
+
+        afterEach(() => {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        });
+
+        /**
+         * Compute the digest of a block of entries, independently
+         * from BlockDigestsStream: the hash of the concatenation of,
+         * for each entry, the MD5 hash of its key followed by its value
+         *
+         * @param {object[]} entries - block entries, as { key, value }
+         * @return {object} - { size, digest } as stored in the digests
+         * database
+         */
+        function blockDigest(entries) {
+            const hash = crypto.createHash('md5');
+            for (const { key, value } of entries) {
+                hash.update(crypto.createHash('md5').update(key).digest());
+                hash.update(value);
+            }
+            return { size: entries.length, digest: hash.digest('hex') };
+        }
+
+        /**
+         * Expected contents of the digests database: blocks of
+         * blockSize entries, restarting at each bucket, keyed by
+         * their last key
+         *
+         * @param {object[][]} bucketsEntries - for each bucket, the
+         * entries expected in the digests, as { key, value }
+         * @param {number} blockSize - number of entries in each block
+         * @return {object[]} - expected { key, value } database
+         * entries, sorted by key
+         */
+        function expectedDigests(bucketsEntries, blockSize) {
+            const digests = [];
+            for (const entries of bucketsEntries) {
+                for (let i = 0; i < entries.length; i += blockSize) {
+                    const block = entries.slice(i, i + blockSize);
+                    digests.push({
+                        key: block[block.length - 1].key,
+                        value: blockDigest(block),
+                    });
+                }
+            }
+            return digests.sort((a, b) => (a.key < b.key ? -1 : 1));
+        }
+
+        async function readDigestsDb() {
+            const db = new ClassicLevel(digestsDir, { createIfMissing: false });
+            try {
+                const entries = await db.iterator().all();
+                return entries.map(([key, value]) => ({ key, value: JSON.parse(value) }));
+            } finally {
+                await db.close();
+            }
+        }
+
+        it('should output the block digests of the scanned listings', async () => {
+            const [key1, key2, key3, key4] = newSproxydKeys(4);
+            const bigObjectKeys = newSproxydKeys(200);
+            // metadata are stored as raw JSON strings, so that the
+            // expected digested values are exactly what is stored
+            const md = {
+                regular: JSON.stringify(objectMD([key1])),
+                empty: JSON.stringify(objectMD([], { 'content-length': 0, 'location': null })),
+                phd: JSON.stringify(objectMD([key2], { isPHD: true })),
+                versionedMaster: JSON.stringify(objectMD([key3], { versionId: 'v2' })),
+                versionedV1: JSON.stringify(objectMD([key4], { versionId: 'v1' })),
+                bigMpu: JSON.stringify(mpuObjectMD(bigObjectKeys)),
+                other: JSON.stringify(objectMD(newSproxydKeys(1))),
+            };
+            expect(md.bigMpu.length).toBeGreaterThanOrEqual(TRIM_METADATA_MIN_BLOB_SIZE);
+            const bucket1 = await setupBucket({
+                'a-regular': md.regular,
+                'b-empty': md.empty,
+                'c-phd': md.phd,
+                'd-empty-md': '{}',
+                'e-versioned': md.versionedMaster,
+                'e-versioned\0v1': md.versionedV1,
+                'e-versioned\0v2': md.versionedMaster,
+                'f-big-mpu': md.bigMpu,
+            });
+            const bucket2 = await setupBucket({
+                object: md.other,
+            });
+
+            const { exitCode } = await runScan([
+                '--buckets',
+                `${bucket1},${bucket2}`,
+                '--listing-digests-output-dir',
+                digestsDir,
+                '--listing-digests-block-size',
+                '2',
+            ]);
+
+            // exit code from the object with empty metadata
+            expect(exitCode).toBe(104);
+            const bucket1Entries = [
+                { key: `${bucket1}/a-regular`, value: md.regular },
+                // empty objects are included
+                { key: `${bucket1}/b-empty`, value: md.empty },
+                // PHD objects and objects with empty metadata are not
+                // included, and the master key is included under its
+                // versioned key, which is then not included again
+                { key: `${bucket1}/e-versioned\0v2`, value: md.versionedMaster },
+                { key: `${bucket1}/e-versioned\0v1`, value: md.versionedV1 },
+                // trimmed locations are restored for the digest to
+                // match the stored metadata
+                { key: `${bucket1}/f-big-mpu`, value: md.bigMpu },
+            ];
+            const bucket2Entries = [{ key: `${bucket2}/object`, value: md.other }];
+            const digests = await readDigestsDb();
+            // the last block of each bucket is flushed at the end of
+            // the bucket: 2 + 2 + 1 entries for bucket1, 1 for bucket2
+            expect(digests.map(({ value }) => value.size).sort()).toEqual([1, 1, 2, 2]);
+            expect(digests).toEqual(expectedDigests([bucket1Entries, bucket2Entries], 2));
         });
     });
 
