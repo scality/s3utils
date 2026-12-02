@@ -177,30 +177,30 @@ describe('metadataScan', () => {
 // result. The test below sets the counter, calls logProgress, and checks
 // the emitted summary contains the expected `errors` value.
 
-const { createScanStatus, logProgress } = require('../../metadataScan');
+const { MetadataScanner } = require('../../MetadataScan/MetadataScanner');
 
 describe('metadataScan — summary line emits errors count (S3UTILS-236)', () => {
-    let ctx;
+    let scanner;
 
     beforeEach(() => {
-        // Each test gets its own scan context with counters starting
-        // from zero, and a mock logger to inspect what logProgress emits.
-        ctx = {
-            log: { info: jest.fn() },
-            config: {},
-            status: createScanStatus(),
-        };
+        // Each test gets its own scanner with counters starting from
+        // zero, and a mock logger to inspect what logProgress emits.
+        scanner = new MetadataScanner({}, { log: { info: jest.fn() } });
+    });
+
+    afterEach(() => {
+        scanner.httpAgent.destroy();
     });
 
     test('should emit errors count from status.objectsErrors when non-404 sproxyd errors have been counted', () => {
         // Use the customer's actual numbers from the bug report: 59,011
         // objects scanned, 27,152 sproxyd errors.
-        ctx.status.objectsScanned = 59011;
-        ctx.status.objectsErrors = 27152;
+        scanner.status.objectsScanned = 59011;
+        scanner.status.objectsErrors = 27152;
 
-        logProgress(ctx, 'completed scan');
+        scanner.logProgress('completed scan');
 
-        expect(ctx.log.info).toHaveBeenCalledWith('completed scan', expect.objectContaining({
+        expect(scanner.log.info).toHaveBeenCalledWith('completed scan', expect.objectContaining({
             scanned: 59011,
             errors: 27152,
         }));
@@ -211,12 +211,12 @@ describe('metadataScan — summary line emits errors count (S3UTILS-236)', () =>
         // read were misspelled, the value would be undefined and the key
         // would vanish from the output entirely — so we first assert the
         // key is present, then assert the value is 0.
-        ctx.status.objectsScanned = 100;
-        ctx.status.objectsErrors = 0;
+        scanner.status.objectsScanned = 100;
+        scanner.status.objectsErrors = 0;
 
-        logProgress(ctx, 'completed scan');
+        scanner.logProgress('completed scan');
 
-        const emitted = ctx.log.info.mock.calls[0][1];
+        const emitted = scanner.log.info.mock.calls[0][1];
         expect('errors' in emitted).toBe(true);
         expect(emitted.errors).toBe(0);
     });
