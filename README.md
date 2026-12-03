@@ -515,6 +515,33 @@ Options:
   --listing-digests-block-size <number>, LISTING_DIGESTS_BLOCK_SIZE=<number>
       number of keys in each listing digest block (default: 1000)
 
+Exit codes:
+
+When the scan completes and finds several kinds of issues, the exit
+code is the first one listed below that applies. The "completed scan"
+log line gives all the counters.
+
+  0
+      scan completed, no issue found
+  1
+      scan failed
+  101
+      found objects with missing sproxyd keys
+  106
+      found objects with sproxyd keys unreadable by the RING (HTTP 422)
+  102
+      found objects sharing sproxyd keys with other objects
+  104
+      found objects with empty metadata
+  105
+      found objects with broken metadata (invalid location array)
+  107
+      found objects with a duplicate "versionId" metadata field
+  103
+      found objects not fully checked because of errors
+  128 + signal number (e.g. 130 for SIGINT, 143 for SIGTERM)
+      scan interrupted, not complete
+
 Backward compatibility with the legacy script name:
   When invoked as "verifyBucketSproxydKeys.js", the check for missing
   sproxyd keys is enabled by default, and can be disabled by setting the
@@ -581,13 +608,29 @@ Logged fields:
 * **skipped**: number of objects skipped (in case MPU_ONLY is set)
 
 * **haveMissingKeys**: number of object versions found with at least
-    one missing sproxyd key
+    one missing sproxyd key (only when checking sproxyd keys)
+
+* **haveUnreadableKeys**: number of object versions found with at
+    least one sproxyd key that the RING cannot read (HTTP 422, e.g.
+    `SCAL_RING_ECORRUPT`: possible ARC orphan), only when checking
+    sproxyd keys
 
 * **haveDupKeys**: number of object versions found with at least one
     sproxyd key shared with another object version
 
 * **haveEmptyMetadata**: number of objects found with an empty metadata
     blob i.e. `{}`
+
+* **haveBrokenMetadata**: number of object versions found with an
+    invalid location array
+
+* **haveDupVersionIds**: number of objects found with a duplicate
+    "versionId" field in their master metadata
+
+* **errors**: number of object versions that could not be fully
+    checked because of other errors (other sproxyd HTTP error, sproxyd
+    connection error, error fetching the locations from bucketd). They
+    may be transient: re-check these objects
 
 * **url**: current URL `s3://bucket[/object]` for the current listing
     iteration, can be used to resume a scan from this point passing
@@ -617,6 +660,39 @@ Logged fields:
     `s3://bucket/object[%00UrlEncodedVersionId]`
 
 * **sproxydKey**: sproxyd key that is missing
+
+```
+sproxyd check reported unreadable key
+```
+
+This log message is reported when sproxyd returns HTTP 422 for an
+sproxyd key: the key exists but the RING cannot process it. With
+`ringStatus` set to `SCAL_RING_ECORRUPT`, too few ARC parts are left to
+rebuild the data (possible ARC orphan), which can be confirmed with
+`scalarccheckintegrity`. The message may appear more than once for the
+same object in case multiple sproxyd keys are unreadable.
+
+Logged fields:
+
+* **objectUrl**: URL of the affected object version:
+    `s3://bucket/object[%00UrlEncodedVersionId]`
+
+* **sproxydKey**: sproxyd key that is unreadable
+
+* **httpCode**: HTTP status code returned by sproxyd
+
+* **ringStatus**: value of the `X-Scal-Ring-Status` response header,
+    if returned by sproxyd
+
+```
+sproxyd check returned HTTP error
+```
+
+This log message is reported when sproxyd returns an HTTP error other
+than 404 or 422 for an sproxyd key (e.g. 500). It may be transient,
+and is counted in **errors**.
+
+Logged fields: same as for "sproxyd check reported unreadable key".
 
 ```
 duplicate sproxyd key found
