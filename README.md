@@ -437,9 +437,13 @@ that:
 
 1. sproxyd keys are unique across versions of the same object
 2. object metadata is not an empty JSON object '{}'
+3. object metadata is a valid JSON object, reporting apart metadata
+   that is truncated (valid JSON up to its end)
+4. object metadata has no whitespace after the JSON object, as can be
+   added by a manual edit of the metadata
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1) or S3C-5987 (2).
+(1), S3C-5987 (2) or S3C-11340 (3).
 
 With `--check-missing-sproxyd-keys` (or `CHECK_MISSING_SPROXYD_KEYS=1`),
 it also verifies that all sproxyd keys referenced by objects exist on
@@ -529,6 +533,10 @@ log line gives all the counters.
       found objects with missing sproxyd keys
   106
       found objects with sproxyd keys unreadable by the RING (HTTP 422)
+  108
+      found objects with truncated metadata (valid JSON up to its end)
+  109
+      found objects with malformed metadata (invalid JSON other than truncated, or not a JSON object)
   102
       found objects sharing sproxyd keys with other objects
   104
@@ -537,6 +545,8 @@ log line gives all the counters.
       found objects with broken metadata (invalid location array)
   107
       found objects with a duplicate "versionId" metadata field
+  110
+      found objects with whitespace after the JSON object in their metadata
   103
       found objects not fully checked because of errors
   128 + signal number (e.g. 130 for SIGINT, 143 for SIGTERM)
@@ -615,6 +625,13 @@ Logged fields:
     `SCAL_RING_ECORRUPT`: possible ARC orphan), only when checking
     sproxyd keys
 
+* **haveTruncatedMetadata**: number of object versions found with a
+    truncated metadata blob, i.e. valid JSON up to its end
+
+* **haveMalformedMetadata**: number of object versions found with a
+    metadata blob that is not valid JSON other than truncated, or that
+    is not a JSON object
+
 * **haveDupKeys**: number of object versions found with at least one
     sproxyd key shared with another object version
 
@@ -626,6 +643,9 @@ Logged fields:
 
 * **haveDupVersionIds**: number of objects found with a duplicate
     "versionId" field in their master metadata
+
+* **haveTrailingWhitespace**: number of stored metadata entries found
+    with whitespace after the JSON object (e.g. a trailing newline)
 
 * **errors**: number of object versions that could not be fully
     checked because of other errors (other sproxyd HTTP error, sproxyd
@@ -693,6 +713,61 @@ than 404 or 422 for an sproxyd key (e.g. 500). It may be transient,
 and is counted in **errors**.
 
 Logged fields: same as for "sproxyd check reported unreadable key".
+
+```
+object with truncated metadata found
+```
+
+This message is reported when the metadata blob of an object version
+is not valid JSON because it ends before the JSON value is complete,
+while being valid up to its end. A known cause is an object repair bug
+(S3C-11340).
+
+Such objects are not checked further: their sproxyd keys are not
+checked, and they are not included in the listing digests. When the
+master key of a versioned object has truncated metadata, its versioned
+key is scanned on its own.
+
+Logged fields:
+
+* **objectUrl**: URL of the affected object version:
+    `s3://bucket/object[%00UrlEncodedVersionId]`
+
+* **metadataSize**: size in bytes of the metadata blob
+
+* **error**: JSON parsing error, as `{ "message": "..." }`
+
+```
+object with malformed metadata found
+```
+
+This message is reported when the metadata blob of an object version
+is not valid JSON for another reason than being truncated (it has an
+unexpected character before its end), or is valid JSON but not a JSON
+object (e.g. an array, a string or `null`).
+
+Such objects are handled as objects with truncated metadata.
+
+Logged fields: same as for "object with truncated metadata found",
+where **error** tells which case applies.
+
+```
+object with trailing whitespace in metadata found
+```
+
+This message is reported when the metadata blob of an object version
+is a valid JSON object followed by whitespace characters (space, tab,
+newline or carriage return), which Metadata does not expect. A likely
+cause is a manual edit of the metadata that added a trailing newline.
+
+Such objects are otherwise scanned normally. Each stored entry is
+checked, including the versioned key of a master key, which is
+otherwise skipped as already processed with the master key.
+
+Logged fields:
+
+* **objectUrl**: URL of the affected object version:
+    `s3://bucket/object[%00UrlEncodedVersionId]`
 
 ```
 duplicate sproxyd key found

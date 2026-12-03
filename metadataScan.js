@@ -15,6 +15,7 @@ const getObjectURL = require('./MetadataScan/getObjectURL');
 const getBucketdURL = require('./MetadataScan/getBucketdURL');
 const FindDuplicateSproxydKeys = require('./MetadataScan/FindDuplicateSproxydKeys');
 const validateLocations = require('./MetadataScan/validateLocations');
+const { parseMetadata, hasTrailingWhitespace } = require('./MetadataScan/parseMetadata');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
 const BlockDigestsStorage = require('./CompareRaftMembers/BlockDigestsStorage');
 const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
@@ -52,6 +53,18 @@ const SCAN_ISSUES = [
         description: 'objects with sproxyd keys unreadable by the RING (HTTP 422)',
     },
     {
+        counter: 'objectsWithTruncatedMetadata',
+        logField: 'haveTruncatedMetadata',
+        exitCode: 108,
+        description: 'objects with truncated metadata (valid JSON up to its end)',
+    },
+    {
+        counter: 'objectsWithMalformedMetadata',
+        logField: 'haveMalformedMetadata',
+        exitCode: 109,
+        description: 'objects with malformed metadata (invalid JSON other than truncated, or not a JSON object)',
+    },
+    {
         counter: 'objectsWithDupKeys',
         logField: 'haveDupKeys',
         exitCode: 102,
@@ -74,6 +87,12 @@ const SCAN_ISSUES = [
         logField: 'haveDupVersionIds',
         exitCode: 107,
         description: 'objects with a duplicate "versionId" metadata field',
+    },
+    {
+        counter: 'objectsWithTrailingWhitespace',
+        logField: 'haveTrailingWhitespace',
+        exitCode: 110,
+        description: 'objects with whitespace after the JSON object in their metadata',
     },
     {
         counter: 'objectsErrors',
@@ -100,9 +119,13 @@ that:
 
 1. sproxyd keys are unique across versions of the same object
 2. object metadata is not an empty JSON object '{}'
+3. object metadata is a valid JSON object, reporting apart metadata
+   that is truncated (valid JSON up to its end)
+4. object metadata has no whitespace after the JSON object, as can be
+   added by a manual edit of the metadata
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1) or S3C-5987 (2).
+(1), S3C-5987 (2) or S3C-11340 (3).
 
 With --check-missing-sproxyd-keys, it also verifies that all sproxyd
 keys referenced by objects exist on the RING, which can help to
@@ -381,16 +404,41 @@ function httpRequest({ agent, signal }, method, url, cb) {
     req.end();
 }
 
-function getSproxydAlias(ctx, cb) {
-    const url = `http://${ctx.config.sproxydHostport}/.conf`;
+/**
+ * Send a GET request and parse its JSON response body
+ *
+ * @param {object} ctx - scan context
+ * @param {string} url - request URL
+ * @param {function} cb - callback(err, resp): err is set if the
+ * request failed, did not return 200 (then err.statusCode is the
+ * returned status) or returned invalid JSON; resp is the parsed body
+ * @return {undefined}
+ */
+function getJSON(ctx, url, cb) {
     httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
         if (err) {
             return cb(err);
         }
         if (res.statusCode !== 200) {
-            return cb(new Error(`GET ${url} returned status ${res.statusCode}`));
+            const statusErr = new Error(`GET ${url} returned status ${res.statusCode}`);
+            statusErr.statusCode = res.statusCode;
+            return cb(statusErr);
         }
-        const resp = JSON.parse(res.body);
+        let resp;
+        try {
+            resp = JSON.parse(res.body);
+        } catch (parseErr) {
+            return cb(new Error(`GET ${url} returned invalid JSON: ${parseErr.message}`));
+        }
+        return cb(null, resp);
+    });
+}
+
+function getSproxydAlias(ctx, cb) {
+    getJSON(ctx, `http://${ctx.config.sproxydHostport}/.conf`, (err, resp) => {
+        if (err) {
+            return cb(err);
+        }
         ctx.sproxydAlias = resp['ring_driver:0'].alias;
         return cb();
     });
@@ -405,14 +453,10 @@ function raftSessionsToBuckets(ctx, cb) {
         rsList,
         (rs, done) => {
             const url = `http://${ctx.config.bucketdHostport}/_/raft_sessions/${rs}/bucket`;
-            httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
+            getJSON(ctx, url, (err, resp) => {
                 if (err) {
                     return done(err);
                 }
-                if (res.statusCode !== 200) {
-                    return done(new Error(`GET ${url} returned status ${res.statusCode}`));
-                }
-                const resp = JSON.parse(res.body);
                 ctx.remainingBuckets = ctx.remainingBuckets.concat(
                     resp.filter(bucket => !bucket.startsWith('mpuShadowBucket') && bucket !== 'users..bucket'),
                 );
@@ -423,7 +467,17 @@ function raftSessionsToBuckets(ctx, cb) {
     );
 }
 
-function fetchObjectLocations(ctx, bucket, objectKey, cb) {
+/**
+ * Fetch the raw metadata blob of an object from bucketd
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {string} objectKey - object key, may be a versioned key
+ * @param {function} cb - callback(err, value): value is the metadata
+ * blob as stored, not parsed, as it may not be valid JSON
+ * @return {undefined}
+ */
+function fetchObjectMetadata(ctx, bucket, objectKey, cb) {
     const url = getBucketdURL(ctx.config.bucketdHostport, {
         Bucket: bucket,
         Key: objectKey,
@@ -435,9 +489,53 @@ function fetchObjectLocations(ctx, bucket, objectKey, cb) {
         if (res.statusCode !== 200) {
             return cb(new Error(`GET ${url} returned status ${res.statusCode}`));
         }
-        const md = JSON.parse(res.body);
-        return cb(null, md.location);
+        return cb(null, res.body);
     });
+}
+
+/**
+ * Report an object version whose metadata could not be parsed as a
+ * JSON object, counted as scanned and as having truncated or
+ * malformed metadata
+ *
+ * @param {object} ctx - scan context
+ * @param {string} objectUrl - URL of the object version
+ * @param {string} value - metadata blob
+ * @param {object} parseResult - { error, truncated } as returned by
+ * parseMetadata()
+ * @return {undefined}
+ */
+function reportMetadataParseError(ctx, objectUrl, value, { error, truncated }) {
+    const { log, status } = ctx;
+    log.error(truncated ? 'object with truncated metadata found' : 'object with malformed metadata found', {
+        objectUrl,
+        metadataSize: Buffer.byteLength(value),
+        error: { message: error.message },
+    });
+    status.objectsScanned += 1;
+    if (truncated) {
+        status.objectsWithTruncatedMetadata += 1;
+    } else {
+        status.objectsWithMalformedMetadata += 1;
+    }
+}
+
+/**
+ * Report an object version whose metadata has whitespace after its
+ * JSON object, if it does: the object is otherwise scanned normally
+ *
+ * @param {object} ctx - scan context
+ * @param {string} objectUrl - URL of the object version
+ * @param {string} value - metadata blob, a valid JSON object
+ * @return {undefined}
+ */
+function reportTrailingWhitespace(ctx, objectUrl, value) {
+    if (hasTrailingWhitespace(value)) {
+        ctx.log.error('object with trailing whitespace in metadata found', {
+            objectUrl,
+        });
+        ctx.status.objectsWithTrailingWhitespace += 1;
+    }
 }
 
 function checkSproxydKeys(ctx, objectUrl, locations, cb) {
@@ -550,9 +648,20 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
     );
 }
 
+/**
+ * Fetch the metadata of an object from bucketd and check it
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {string} itemKey - object key, may be a versioned key
+ * @param {function} cb - callback(err, locations): err is only an
+ * AbortedError; locations is the locations array of the object, unset
+ * if its metadata could not be fetched or is invalid
+ * @return {undefined}
+ */
 function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
     const objectUrl = getObjectURL(bucket, itemKey);
-    return fetchObjectLocations(ctx, bucket, itemKey, (err, locations) => {
+    return fetchObjectMetadata(ctx, bucket, itemKey, (err, value) => {
         if (err instanceof AbortedError) {
             return cb(err);
         }
@@ -565,6 +674,13 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
             ctx.status.objectsErrors += 1;
             return cb();
         }
+        const parseResult = parseMetadata(value);
+        if (parseResult.error) {
+            reportMetadataParseError(ctx, objectUrl, value, parseResult);
+            return cb();
+        }
+        reportTrailingWhitespace(ctx, objectUrl, value);
+        const locations = parseResult.md.location;
         return checkSproxydKeys(ctx, objectUrl, locations, checkErr => {
             if (checkErr) {
                 return cb(checkErr);
@@ -581,21 +697,15 @@ function listBucketIter(ctx, bucket, cb) {
         MaxKeys: config.listingLimit,
         KeyMarker: status.KeyMarker,
     });
-    httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
+    getJSON(ctx, url, (err, resp) => {
         if (err) {
+            if (err.statusCode === 404) {
+                // the bucket was deleted during scan, so we continue to next bucket
+                status.bucketsDeleted += 1;
+                return cb(null, false);
+            }
             return cb(err);
         }
-
-        if (res.statusCode === 404) {
-            // the bucket was deleted during scan, so we continue to next bucket
-            status.bucketsDeleted += 1;
-            return cb(null, false);
-        }
-
-        if (res.statusCode !== 200) {
-            return cb(new Error(`GET ${url} returned status ${res.statusCode}`));
-        }
-        const resp = JSON.parse(res.body);
         const { Contents, IsTruncated } = resp;
 
         return async.mapLimit(
@@ -609,7 +719,19 @@ function listBucketIter(ctx, bucket, cb) {
                 const objectUrl = getObjectURL(bucket, item.key);
                 let digestKey = item.key;
 
-                const md = JSON.parse(item.value);
+                const parseResult = parseMetadata(item.value);
+                if (parseResult.error) {
+                    // the version ID of a master key cannot be
+                    // known: its versioned key, if any, is scanned
+                    // on its own
+                    reportMetadataParseError(ctx, objectUrl, item.value, parseResult);
+                    ctx.findDuplicateSproxydKeys.skipVersion();
+                    return itemDone();
+                }
+                const { md } = parseResult;
+                // checked on each stored entry, including versioned
+                // keys skipped below, as each may have been edited
+                reportTrailingWhitespace(ctx, objectUrl, item.value);
                 if (vidSepPos === -1) {
                     const reVersionIds = /"versionId":"([^"]*)"/g;
                     const versionIds = [];
@@ -693,6 +815,12 @@ function listBucketIter(ctx, bucket, cb) {
                         return itemDone(null, { key: digestKey, value: item.value });
                     });
                 }
+                // Trailing whitespace is reported once: bucketd trims
+                // the location of big metadata from listing entries
+                // and re-serializes them without trailing whitespace,
+                // so it is only found in the fetched metadata. It is
+                // reported twice only for small metadata without
+                // location, already reported as broken metadata.
                 return fetchAndCheckObject(ctx, bucket, item.key, (checkErr, location) => {
                     if (checkErr) {
                         return itemDone(checkErr);
@@ -1030,7 +1158,7 @@ if (require.main === module) {
             // is logged before exiting
             abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
             // shell convention, to tell an interrupted scan from a
-            // completed one (0 or 101-107) and from a failed one (1)
+            // completed one (0 or 101-110) and from a failed one (1)
             process.exit(128 + os.constants.signals[signal]);
         });
     }
