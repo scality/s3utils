@@ -2,6 +2,7 @@ const getObjectURL = require('../../MetadataScan/getObjectURL');
 const getBucketdURL = require('../../MetadataScan/getBucketdURL');
 const FindDuplicateSproxydKeys = require('../../MetadataScan/FindDuplicateSproxydKeys');
 const validateLocations = require('../../MetadataScan/validateLocations');
+const { createScanStatus, logProgress, getExitCode } = require('../../metadataScan');
 
 describe('metadataScan', () => {
     test('getObjectURL', () => {
@@ -177,8 +178,6 @@ describe('metadataScan', () => {
 // result. The test below sets the counter, calls logProgress, and checks
 // the emitted summary contains the expected `errors` value.
 
-const { createScanStatus, logProgress } = require('../../metadataScan');
-
 describe('metadataScan — summary line emits errors count (S3UTILS-236)', () => {
     let ctx;
 
@@ -188,7 +187,7 @@ describe('metadataScan — summary line emits errors count (S3UTILS-236)', () =>
         ctx = {
             log: { info: jest.fn() },
             config: {},
-            status: createScanStatus(),
+            status: createScanStatus({}),
         };
     });
 
@@ -219,5 +218,26 @@ describe('metadataScan — summary line emits errors count (S3UTILS-236)', () =>
         const emitted = ctx.log.info.mock.calls[0][1];
         expect('errors' in emitted).toBe(true);
         expect(emitted.errors).toBe(0);
+    });
+});
+
+describe('metadataScan — getExitCode', () => {
+    test('should return 0 when no issue was found', () => {
+        const status = createScanStatus({ checkMissingSproxydKeys: true });
+        status.objectsScanned = 100;
+
+        expect(getExitCode(status)).toBe(0);
+    });
+
+    test('should return the exit code of the highest priority issue found', () => {
+        const status = createScanStatus({ checkMissingSproxydKeys: true });
+        status.objectsScanned = 100;
+        status.objectsErrors = 3;
+        status.objectsWithDupKeys = 2;
+        status.objectsWithUnreadableKeys = 1;
+
+        // unreadable keys (106) take precedence over duplicate keys
+        // (102) and other errors (103)
+        expect(getExitCode(status)).toBe(106);
     });
 });
