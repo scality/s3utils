@@ -773,6 +773,26 @@ describe('metadataScan', () => {
             expect(digests.map(({ value }) => value.size).sort()).toEqual([1, 1, 2, 2]);
             expect(digests).toEqual(expectedDigests([bucket1Entries, bucket2Entries], 2));
         });
+
+        it('should fail when the digests database cannot be opened', async () => {
+            const bucket = await setupBucket({
+                object: objectMD(newSproxydKeys(1)),
+            });
+            // hold the database lock, so that the scan cannot open it
+            const lockingDb = new ClassicLevel(digestsDir);
+            await lockingDb.open();
+            try {
+                const startTime = Date.now();
+                await expect(
+                    runScan(['--buckets', bucket, '--listing-digests-output-dir', digestsDir]),
+                ).rejects.toMatchObject({ code: 'LEVEL_DATABASE_NOT_OPEN' });
+                // the listing is not retried on a digests error, which
+                // would take at least 5 seconds per retry
+                expect(Date.now() - startTime).toBeLessThan(5000);
+            } finally {
+                await lockingDb.close();
+            }
+        });
     });
 
     describe('--keys-from-stdin', () => {
