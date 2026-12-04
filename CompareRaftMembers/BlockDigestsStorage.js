@@ -62,6 +62,12 @@ class BlockDigestsStorage extends stream.Writable {
             });
         }
     }
+
+    _destroy(err, callback) {
+        // also called after _final() through autoDestroy: closing an
+        // already closed db is a no-op
+        this.db.close().then(() => callback(err), callback);
+    }
 }
 
 module.exports = BlockDigestsStorage;

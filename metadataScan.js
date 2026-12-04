@@ -807,10 +807,10 @@ function main(ctx, cb) {
                     return done();
                 }
                 ctx.digestsStream.end();
-                return waitForEvent(ctx, ctx.levelStream, 'finish', done);
+                return waitForEvent(ctx, ctx.levelStream, 'close', done);
             },
         ],
-        err => {
+        err => destroyDigestsStreams(ctx, () => {
             releaseResources(ctx);
 
             // the last status of an aborted scan is logged by stop()
@@ -826,8 +826,27 @@ function main(ctx, cb) {
             }
             logProgress(ctx, 'completed scan');
             return cb(null, getExitCode(ctx.status));
-        },
+        }),
     );
+}
+
+/**
+ * Destroy the listing digests streams if still open, which happens
+ * after a failed or aborted scan, closing the digests database
+ *
+ * @param {object} ctx - scan context
+ * @param {function} cb - callback() called once the digests database
+ * is closed
+ * @return {undefined}
+ */
+function destroyDigestsStreams(ctx, cb) {
+    if (!ctx.levelStream || ctx.levelStream.closed) {
+        return process.nextTick(cb);
+    }
+    ctx.levelStream.once('close', () => cb());
+    ctx.digestsStream.destroy();
+    ctx.levelStream.destroy();
+    return undefined;
 }
 
 /**
@@ -852,9 +871,6 @@ function releaseResources(ctx) {
  * @return {undefined}
  */
 function stop(ctx) {
-    if (ctx.digestsStream) {
-        ctx.digestsStream.destroy();
-    }
     ctx.log.info('stopping execution');
     logProgress(ctx, 'last status');
     releaseResources(ctx);
