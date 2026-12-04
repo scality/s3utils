@@ -1,4 +1,6 @@
 /* eslint-disable no-console */
+// the scan context "ctx" is designed to be updated by scan functions
+/* eslint no-param-reassign: ["warn", { "props": true, "ignorePropertyModificationsFor": ["ctx"] }] */
 const http = require('http');
 const { http: httpArsn } = require('httpagent');
 const async = require('async');
@@ -65,87 +67,126 @@ Backward compatibility with the legacy script name:
   NO_MISSING_KEY_CHECK environment variable to 1, true or yes.
 `;
 
-// only parse the command line when launched as a CLI: when required
-// by a test, process.argv holds the test runner arguments
-const argv = require.main === module ? process.argv : [];
+/**
+ * Error caused by an invalid usage of the script, reported along
+ * with the usage text
+ */
+class UsageError extends Error {}
 
-if (isHelpRequested(argv.slice(2))) {
-    console.log(USAGE);
-    process.exit(0);
+/**
+ * Error caused by the scan being aborted through its abort signal
+ *
+ * It is not retried, so that it propagates through the scan
+ * functions and stops further processing.
+ */
+class AbortedError extends Error {
+    constructor() {
+        super('scan aborted');
+    }
 }
 
-let config;
-try {
-    config = getConfig({ env: process.env, argv });
-} catch (err) {
-    console.error(`ERROR: ${err.message}`);
-    console.error(USAGE);
-    process.exit(1);
+/**
+ * Create the status of a scan, with all counters set to zero
+ *
+ * @return {object} - scan status
+ */
+function createScanStatus() {
+    return {
+        objectsSkipped: 0,
+        objectsScanned: 0,
+        objectsWithMissingKeys: 0,
+        objectsWithDupKeys: 0,
+        objectsWithEmptyMetadata: 0,
+        objectsWithDupVersionIds: 0,
+        objectsWithBrokenMetadata: 0,
+        objectsErrors: 0,
+        bucketInProgress: null,
+        KeyMarker: '',
+        bucketsDeleted: 0,
+    };
 }
 
-const log = new Logger('s3utils:metadataScan');
-
-const httpAgent = new httpArsn.Agent({
-    keepAlive: true,
-});
-
-const status = {
-    objectsSkipped: 0,
-    objectsScanned: 0,
-    objectsWithMissingKeys: 0,
-    objectsWithDupKeys: 0,
-    objectsWithEmptyMetadata: 0,
-    objectsWithDupVersionIds: 0,
-    objectsWithBrokenMetadata: 0,
-    objectsErrors: 0,
-    bucketInProgress: null,
-    KeyMarker: '',
-    bucketsDeleted: 0,
-};
-
-let remainingBuckets = config.buckets || [];
-let sproxydAlias;
-
-// used to skip versions that have already been processed as master key
-let lastMasterKey;
-let lastMasterVersionId;
-
-// helper to detect duplicate sproxyd keys
-let findDuplicateSproxydKeys;
-
-// digests stream, to create block digests from a stream of key/value pairs
-let digestsStream;
-let levelStream;
-if (config.listingDigestsOutputDir) {
-    digestsStream = new BlockDigestsStream({ blockSize: config.listingDigestsBlockSize });
-    levelStream = new BlockDigestsStorage({ levelPath: config.listingDigestsOutputDir });
-    digestsStream.pipe(levelStream);
+/**
+ * Create the context holding the configuration and state of a scan
+ *
+ * @param {object} config - scan configuration, see getConfig()
+ * @param {werelogs.Logger} log - logger
+ * @param {stream.Readable} stdin - input stream of objects to scan,
+ * used with the "keysFromStdin" option
+ * @param {AbortSignal} [signal] - signal to abort the scan
+ * @return {object} - scan context, passed to all scan functions
+ */
+function createScanContext(config, log, stdin, signal) {
+    const httpAgent = new httpArsn.Agent({
+        keepAlive: true,
+    });
+    const ctx = {
+        config,
+        log,
+        stdin,
+        signal,
+        httpAgent,
+        // options passed to httpRequest()
+        requestOptions: { agent: httpAgent, signal },
+        status: createScanStatus(),
+        remainingBuckets: config.buckets || [],
+        sproxydAlias: undefined,
+        // used to skip versions that have already been processed as master key
+        lastMasterKey: undefined,
+        lastMasterVersionId: undefined,
+        // helper to detect duplicate sproxyd keys
+        findDuplicateSproxydKeys: undefined,
+        // digests stream, to create block digests from a stream of key/value pairs
+        digestsStream: undefined,
+        levelStream: undefined,
+    };
+    if (config.listingDigestsOutputDir) {
+        ctx.digestsStream = new BlockDigestsStream({ blockSize: config.listingDigestsBlockSize });
+        ctx.levelStream = new BlockDigestsStorage({ levelPath: config.listingDigestsOutputDir });
+        ctx.digestsStream.pipe(ctx.levelStream);
+    }
+    return ctx;
 }
 
-function setupFromUrl(fromUrl) {
+/**
+ * Restrict the buckets to scan and set the initial listing marker
+ * from the FROM_URL option
+ *
+ * @param {object} ctx - scan context
+ * @param {string} fromUrl - URL to resume from ("s3://bucket[/key]")
+ * @return {undefined}
+ * @throws {UsageError} - if the URL is invalid or its bucket is not
+ * part of the buckets to scan
+ */
+function setupFromUrl(ctx, fromUrl) {
     if (!fromUrl.startsWith('s3://')) {
-        console.error('ERROR: FROM_URL must start with "s3://"');
-        console.error(USAGE);
-        process.exit(1);
+        throw new UsageError('FROM_URL must start with "s3://"');
     }
     const trimmed = fromUrl.slice(5);
     const sep = trimmed.indexOf('/');
     const bucket = sep !== -1 ? trimmed.slice(0, sep) : trimmed;
-    const bucketIndex = remainingBuckets.indexOf(bucket);
+    const bucketIndex = ctx.remainingBuckets.indexOf(bucket);
     if (bucketIndex === -1) {
-        console.error(
-            `ERROR: FROM_URL bucket ${bucket} ` +
-                `${config.buckets ? 'is not in BUCKETS' : 'does not belong to RAFT_SESSIONS'}`,
+        throw new UsageError(
+            `FROM_URL bucket ${bucket} ` +
+                `${ctx.config.buckets ? 'is not in BUCKETS' : 'does not belong to RAFT_SESSIONS'}`,
         );
-        console.error(USAGE);
-        process.exit(1);
     }
-    remainingBuckets = remainingBuckets.slice(bucketIndex);
+    ctx.remainingBuckets = ctx.remainingBuckets.slice(bucketIndex);
     const encodedKey = trimmed.slice(bucket.length + 1);
-    status.KeyMarker = decodeURI(encodedKey);
+    ctx.status.KeyMarker = decodeURI(encodedKey);
 }
 
-function logProgress(message) {
+/**
+ * Log the scan status counters and current position
+ *
+ * @param {object} ctx - scan context, only "log", "config" and
+ * "status" attributes are used
+ * @param {string} message - log message
+ * @return {undefined}
+ */
+function logProgress(ctx, message) {
+    const { log, config, status } = ctx;
     log.info(message, {
         skipped: status.objectsSkipped,
         scanned: status.objectsScanned,
@@ -159,10 +200,76 @@ function logProgress(message) {
     });
 }
 
-setInterval(() => logProgress('progress update'), config.logProgressInterval * 1000);
+/**
+ * Wrap a callback so that it gets called with an AbortedError if the
+ * scan gets aborted before the operation completes
+ *
+ * @param {object} ctx - scan context
+ * @param {function} stopOperation - called when the scan gets aborted
+ * before completion, to stop the ongoing operation
+ * @param {function} cb - callback(err, ...args): called once, with an
+ * AbortedError if the scan got aborted, otherwise with the arguments
+ * passed to the returned function
+ * @return {function} - callback to invoke when the operation completes
+ */
+function abortableCallback(ctx, stopOperation, cb) {
+    const { signal } = ctx;
+    const done = jsutil.once((...args) => {
+        if (signal) {
+            signal.removeEventListener('abort', onAbort);
+        }
+        cb(...args);
+    });
+    function onAbort() {
+        stopOperation();
+        done(new AbortedError());
+    }
+    if (signal) {
+        if (signal.aborted) {
+            process.nextTick(onAbort);
+        } else {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+    }
+    return done;
+}
 
-function httpRequest(method, url, cb) {
-    const cbOnce = jsutil.once(cb);
+/**
+ * Wait for an event to be emitted, unless the scan gets aborted first
+ *
+ * @param {object} ctx - scan context
+ * @param {EventEmitter} emitter - emitter of the event
+ * @param {string} event - event name, must be emitted without
+ * arguments (e.g. "drain" or "finish"), as they would be passed to cb
+ * @param {function} cb - callback(err): err is an AbortedError if
+ * the scan got aborted before the event was emitted
+ * @return {undefined}
+ */
+function waitForEvent(ctx, emitter, event, cb) {
+    const done = abortableCallback(ctx, () => emitter.off(event, done), cb);
+    emitter.once(event, done);
+}
+
+/**
+ * Send an HTTP request and read its response body
+ *
+ * @param {object} options - request options
+ * @param {http.Agent} options.agent - HTTP agent
+ * @param {AbortSignal} [options.signal] - signal aborting the request
+ * @param {string} method - HTTP method
+ * @param {string} url - request URL
+ * @param {function} cb - callback(err, res): err is an AbortedError
+ * if the request got aborted by the signal; res.body holds the
+ * response body, except for HEAD requests
+ * @return {undefined}
+ */
+function httpRequest({ agent, signal }, method, url, cb) {
+    const cbOnce = jsutil.once((err, res) => {
+        if (err && signal && signal.aborted) {
+            return cb(new AbortedError());
+        }
+        return cb(err, res);
+    });
     const urlObj = new URL(url);
     const req = http.request(
         {
@@ -170,7 +277,8 @@ function httpRequest(method, url, cb) {
             port: urlObj.port,
             path: `${urlObj.pathname}${urlObj.search}`,
             method,
-            agent: httpAgent,
+            agent,
+            signal,
         },
         res => {
             if (method === 'HEAD') {
@@ -194,9 +302,9 @@ function httpRequest(method, url, cb) {
     req.end();
 }
 
-function getSproxydAlias(cb) {
-    const url = `http://${config.sproxydHostport}/.conf`;
-    httpRequest('GET', url, (err, res) => {
+function getSproxydAlias(ctx, cb) {
+    const url = `http://${ctx.config.sproxydHostport}/.conf`;
+    httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -204,29 +312,29 @@ function getSproxydAlias(cb) {
             return cb(new Error(`GET ${url} returned status ${res.statusCode}`));
         }
         const resp = JSON.parse(res.body);
-        sproxydAlias = resp['ring_driver:0'].alias;
+        ctx.sproxydAlias = resp['ring_driver:0'].alias;
         return cb();
     });
 }
 
-function raftSessionsToBuckets(cb) {
-    if (!config.raftSessions) {
+function raftSessionsToBuckets(ctx, cb) {
+    if (!ctx.config.raftSessions) {
         return cb();
     }
-    const rsList = config.raftSessions;
+    const rsList = ctx.config.raftSessions;
     return async.each(
         rsList,
         (rs, done) => {
-            const url = `http://${config.bucketdHostport}/_/raft_sessions/${rs}/bucket`;
-            httpRequest('GET', url, (err, res) => {
+            const url = `http://${ctx.config.bucketdHostport}/_/raft_sessions/${rs}/bucket`;
+            httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
                 if (err) {
-                    return cb(err);
+                    return done(err);
                 }
                 if (res.statusCode !== 200) {
-                    return cb(new Error(`GET ${url} returned status ${res.statusCode}`));
+                    return done(new Error(`GET ${url} returned status ${res.statusCode}`));
                 }
                 const resp = JSON.parse(res.body);
-                remainingBuckets = remainingBuckets.concat(
+                ctx.remainingBuckets = ctx.remainingBuckets.concat(
                     resp.filter(bucket => !bucket.startsWith('mpuShadowBucket') && bucket !== 'users..bucket'),
                 );
                 return done();
@@ -236,12 +344,12 @@ function raftSessionsToBuckets(cb) {
     );
 }
 
-function fetchObjectLocations(bucket, objectKey, cb) {
-    const url = getBucketdURL(config.bucketdHostport, {
+function fetchObjectLocations(ctx, bucket, objectKey, cb) {
+    const url = getBucketdURL(ctx.config.bucketdHostport, {
         Bucket: bucket,
         Key: objectKey,
     });
-    httpRequest('GET', url, (err, res) => {
+    httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -253,8 +361,9 @@ function fetchObjectLocations(bucket, objectKey, cb) {
     });
 }
 
-function checkSproxydKeys(objectUrl, locations, cb) {
-    if (!validateLocations(objectUrl, locations, status, findDuplicateSproxydKeys)) {
+function checkSproxydKeys(ctx, objectUrl, locations, cb) {
+    const { config, log, status } = ctx;
+    if (!validateLocations(objectUrl, locations, status, ctx.findDuplicateSproxydKeys)) {
         return process.nextTick(cb);
     }
 
@@ -262,7 +371,11 @@ function checkSproxydKeys(objectUrl, locations, cb) {
     let keyMissing = false;
     let dupKey = false;
 
-    const onComplete = () => {
+    const onComplete = err => {
+        if (err) {
+            // only an AbortedError is passed here
+            return cb(err);
+        }
         status.objectsScanned += 1;
         if (keyError) {
             status.objectsErrors += 1;
@@ -275,7 +388,7 @@ function checkSproxydKeys(objectUrl, locations, cb) {
         return cb();
     };
 
-    const dupInfo = findDuplicateSproxydKeys.insertVersion(
+    const dupInfo = ctx.findDuplicateSproxydKeys.insertVersion(
         objectUrl,
         locations.map(loc => loc.key),
     );
@@ -302,8 +415,11 @@ function checkSproxydKeys(objectUrl, locations, cb) {
         locations,
         (loc, locDone) => {
             // existence check
-            const sproxydUrl = `http://${config.sproxydHostport}/${sproxydAlias}/${loc.key}`;
-            httpRequest('HEAD', sproxydUrl, (err, res) => {
+            const sproxydUrl = `http://${config.sproxydHostport}/${ctx.sproxydAlias}/${loc.key}`;
+            httpRequest(ctx.requestOptions, 'HEAD', sproxydUrl, (err, res) => {
+                if (err instanceof AbortedError) {
+                    return locDone(err);
+                }
                 if (err) {
                     log.error('sproxyd check error', {
                         objectUrl,
@@ -330,36 +446,45 @@ function checkSproxydKeys(objectUrl, locations, cb) {
                         sproxydKey: loc.key,
                     });
                 }
-                locDone();
+                return locDone();
             });
         },
         onComplete,
     );
 }
 
-function fetchAndCheckObject(bucket, itemKey, cb) {
+function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
     const objectUrl = getObjectURL(bucket, itemKey);
-    return fetchObjectLocations(bucket, itemKey, (err, locations) => {
+    return fetchObjectLocations(ctx, bucket, itemKey, (err, locations) => {
+        if (err instanceof AbortedError) {
+            return cb(err);
+        }
         if (err) {
-            log.error('error fetching object locations array', {
+            ctx.log.error('error fetching object locations array', {
                 objectUrl,
                 error: { message: err.message },
             });
-            status.objectsScanned += 1;
-            status.objectsErrors += 1;
+            ctx.status.objectsScanned += 1;
+            ctx.status.objectsErrors += 1;
             return cb();
         }
-        return checkSproxydKeys(objectUrl, locations, () => cb(locations));
+        return checkSproxydKeys(ctx, objectUrl, locations, checkErr => {
+            if (checkErr) {
+                return cb(checkErr);
+            }
+            return cb(null, locations);
+        });
     });
 }
 
-function listBucketIter(bucket, cb) {
+function listBucketIter(ctx, bucket, cb) {
+    const { config, log, status, digestsStream } = ctx;
     const url = getBucketdURL(config.bucketdHostport, {
         Bucket: bucket,
         MaxKeys: config.listingLimit,
         KeyMarker: status.KeyMarker,
     });
-    httpRequest('GET', url, (err, res) => {
+    httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -411,17 +536,17 @@ function listBucketIter(bucket, cb) {
                         // ID to allow correct skipping of version keys
                         md.versionId = versionIds[0];
                     }
-                    lastMasterKey = item.key;
-                    lastMasterVersionId = md.versionId;
+                    ctx.lastMasterKey = item.key;
+                    ctx.lastMasterVersionId = md.versionId;
                     if (md.versionId) {
                         digestKey = `${item.key}\0${md.versionId}`;
                     }
                 } else {
                     const masterKey = item.key.slice(0, vidSepPos);
-                    if (masterKey === lastMasterKey && md.versionId === lastMasterVersionId) {
+                    if (masterKey === ctx.lastMasterKey && md.versionId === ctx.lastMasterVersionId) {
                         // we have already processed this versioned key as
                         // the master key, so skip it
-                        findDuplicateSproxydKeys.skipVersion();
+                        ctx.findDuplicateSproxydKeys.skipVersion();
                         return itemDone();
                     }
                 }
@@ -432,13 +557,13 @@ function listBucketIter(bucket, cb) {
                     });
                     status.objectsScanned += 1;
                     status.objectsWithEmptyMetadata += 1;
-                    findDuplicateSproxydKeys.skipVersion();
+                    ctx.findDuplicateSproxydKeys.skipVersion();
                     return itemDone();
                 }
 
                 if (md.isPHD) {
                     // object is a Place Holder Delete (PHD)
-                    findDuplicateSproxydKeys.skipVersion();
+                    ctx.findDuplicateSproxydKeys.skipVersion();
                     return itemDone();
                 }
 
@@ -447,14 +572,14 @@ function listBucketIter(bucket, cb) {
                 if (config.mpuOnly && isNotMPU) {
                     // not an MPU object
                     status.objectsSkipped += 1;
-                    findDuplicateSproxydKeys.skipVersion();
+                    ctx.findDuplicateSproxydKeys.skipVersion();
                     return itemDone();
                 }
 
                 if (md['content-length'] === 0) {
                     // empty object
                     status.objectsScanned += 1;
-                    findDuplicateSproxydKeys.skipVersion();
+                    ctx.findDuplicateSproxydKeys.skipVersion();
                     // empty objects should be included in the digest,
                     // hence returning their metadata to the map results
                     return itemDone(null, { key: digestKey, value: item.value });
@@ -464,11 +589,17 @@ function listBucketIter(bucket, cb) {
                 // result, we need to fetch the locations array from
                 // bucketd explicitly in this case
                 if (md.location) {
-                    return checkSproxydKeys(objectUrl, md.location, () => {
-                        itemDone(null, { key: digestKey, value: item.value });
+                    return checkSproxydKeys(ctx, objectUrl, md.location, checkErr => {
+                        if (checkErr) {
+                            return itemDone(checkErr);
+                        }
+                        return itemDone(null, { key: digestKey, value: item.value });
                     });
                 }
-                return fetchAndCheckObject(bucket, item.key, location => {
+                return fetchAndCheckObject(ctx, bucket, item.key, (checkErr, location) => {
+                    if (checkErr) {
+                        return itemDone(checkErr);
+                    }
                     if (location && digestsStream) {
                         // thanks to preservation of JS object attribute
                         // order, we can attach the locations array and
@@ -476,14 +607,17 @@ function listBucketIter(bucket, cb) {
                         // stored in the DB on disk. This is needed for
                         // the block digests to have a chance to match.
                         const fullMdBlob = JSON.stringify(Object.assign(md, { location }));
-                        itemDone(null, { key: digestKey, value: fullMdBlob });
-                    } else {
-                        // if there was an error fetching locations, just ignore the entry
-                        itemDone();
+                        return itemDone(null, { key: digestKey, value: fullMdBlob });
                     }
+                    // if there was an error fetching locations, just ignore the entry
+                    return itemDone();
                 });
             },
-            (_, items) => {
+            (itemsErr, items) => {
+                if (itemsErr) {
+                    // only an AbortedError is passed here
+                    return cb(itemsErr);
+                }
                 if (IsTruncated) {
                     status.KeyMarker = Contents[Contents.length - 1].key;
                 }
@@ -496,42 +630,65 @@ function listBucketIter(bucket, cb) {
                     });
                 }
                 if (digestsStream && digestsStream.writableNeedDrain) {
-                    digestsStream.once('drain', () => cb(null, IsTruncated));
-                } else {
-                    cb(null, IsTruncated);
+                    return waitForEvent(ctx, digestsStream, 'drain', drainErr => cb(drainErr, IsTruncated));
                 }
+                return cb(null, IsTruncated);
             },
         );
     });
 }
 
-function listBucket(bucket, cb) {
-    status.bucketInProgress = bucket;
+function listBucket(ctx, bucket, cb) {
+    ctx.status.bucketInProgress = bucket;
 
-    findDuplicateSproxydKeys = new FindDuplicateSproxydKeys(DUPLICATE_KEYS_WINDOW_SIZE);
+    ctx.findDuplicateSproxydKeys = new FindDuplicateSproxydKeys(DUPLICATE_KEYS_WINDOW_SIZE);
 
-    logProgress('start scanning bucket');
+    logProgress(ctx, 'start scanning bucket');
     async.doWhilst(
-        done => async.retry({ times: 100, interval: 5000 }, _done => listBucketIter(bucket, _done), done),
+        done =>
+            async.retry(
+                {
+                    times: 100,
+                    interval: 5000,
+                    errorFilter: err => !(err instanceof AbortedError),
+                },
+                _done => listBucketIter(ctx, bucket, _done),
+                done,
+            ),
         async IsTruncated => IsTruncated,
         err => {
-            status.bucketInProgress = null;
-            status.KeyMarker = '';
-            if (digestsStream) {
-                // flush the digests stream to output the last bucket block
-                digestsStream.flush();
+            if (err instanceof AbortedError) {
+                // keep the scan position in the status, as the
+                // last status logged when stopping the scan
+                return cb(err);
             }
-            cb(err);
+            ctx.status.bucketInProgress = null;
+            ctx.status.KeyMarker = '';
+            if (ctx.digestsStream) {
+                // flush the digests stream to output the last bucket block
+                ctx.digestsStream.flush();
+            }
+            return cb(err);
         },
     );
 }
 
-function consumeStdin(cb) {
-    findDuplicateSproxydKeys = new FindDuplicateSproxydKeys(DUPLICATE_KEYS_WINDOW_SIZE);
+function consumeStdin(ctx, cb) {
+    const { config, log } = ctx;
+    ctx.findDuplicateSproxydKeys = new FindDuplicateSproxydKeys(DUPLICATE_KEYS_WINDOW_SIZE);
 
-    const itemStream = process.stdin.pipe(jsonStream.parse());
+    const itemStream = ctx.stdin.pipe(jsonStream.parse());
+    const done = abortableCallback(
+        ctx,
+        () => {
+            ctx.stdin.unpipe(itemStream);
+            itemStream.destroy();
+        },
+        cb,
+    );
     let nParallel = 0;
     let streamDone = false;
+
     itemStream
         .on('data', item => {
             if (!item.bucket) {
@@ -546,113 +703,273 @@ function consumeStdin(cb) {
             if (nParallel === config.workers) {
                 itemStream.pause();
             }
-            return fetchAndCheckObject(item.bucket, item.key, () => {
+            return fetchAndCheckObject(ctx, item.bucket, item.key, err => {
+                if (err) {
+                    // only an AbortedError is passed here, the abort
+                    // signal listener has already stopped the stream
+                    return done(err);
+                }
                 if (nParallel === config.workers) {
                     itemStream.resume();
                 }
                 --nParallel;
                 if (nParallel === 0 && streamDone) {
-                    cb();
+                    done();
                 }
+                return undefined;
             });
         })
         .on('end', () => {
             streamDone = true;
             if (nParallel === 0) {
-                cb();
+                done();
             }
         })
         .on('error', err => {
             log.error('error parsing JSON input', {
                 error: err.message,
             });
-            return cb(err);
+            done(err);
         });
+    return undefined;
 }
 
-function main() {
+/**
+ * Get the process exit code reflecting the scan results
+ *
+ * @param {object} scanStatus - scan status counters
+ * @return {number} - 0 if no issue was found, otherwise an exit code
+ * specific to the first kind of issue found, in order of precedence:
+ * 101 (missing sproxyd keys), 102 (duplicate sproxyd keys), 104
+ * (empty metadata), 105 (broken metadata), 103 (other errors)
+ */
+function getExitCode(scanStatus) {
+    if (scanStatus.objectsWithMissingKeys) {
+        return 101;
+    }
+    if (scanStatus.objectsWithDupKeys) {
+        return 102;
+    }
+    if (scanStatus.objectsWithEmptyMetadata) {
+        return 104;
+    }
+    if (scanStatus.objectsWithBrokenMetadata) {
+        return 105;
+    }
+    if (scanStatus.objectsErrors) {
+        return 103;
+    }
+    return 0;
+}
+
+/**
+ * Run the scan
+ *
+ * @param {object} ctx - scan context, see createScanContext()
+ * @param {function} cb - callback(err, exitCode): err is a
+ * UsageError for invalid options, an AbortedError if the scan was
+ * aborted through ctx.signal, or another error if the scan could not
+ * complete; exitCode is the process exit code reflecting the scan
+ * results, see getExitCode()
+ * @return {undefined}
+ */
+function main(ctx, cb) {
+    const { config } = ctx;
+    ctx.progressTimer = setInterval(() => logProgress(ctx, 'progress update'), config.logProgressInterval * 1000);
     async.series(
         [
             done => {
                 if (!config.checkMissingSproxydKeys) {
                     return done();
                 }
-                return getSproxydAlias(done);
+                return getSproxydAlias(ctx, done);
             },
-            done => raftSessionsToBuckets(done),
+            done => raftSessionsToBuckets(ctx, done),
             done => {
                 if (config.fromUrl) {
-                    setupFromUrl(config.fromUrl);
+                    try {
+                        setupFromUrl(ctx, config.fromUrl);
+                    } catch (err) {
+                        return done(err);
+                    }
                 }
                 if (config.keysFromStdin) {
-                    return consumeStdin(done);
+                    return consumeStdin(ctx, done);
                 }
-                return async.eachSeries(remainingBuckets, listBucket, done);
+                return async.eachSeries(
+                    ctx.remainingBuckets,
+                    (bucket, bucketDone) => listBucket(ctx, bucket, bucketDone),
+                    done,
+                );
             },
             done => {
-                if (digestsStream) {
-                    digestsStream.end();
-                    levelStream.on('finish', done);
-                } else {
-                    done();
+                if (!ctx.digestsStream) {
+                    return done();
                 }
+                ctx.digestsStream.end();
+                return waitForEvent(ctx, ctx.levelStream, 'finish', done);
             },
         ],
         err => {
+            releaseResources(ctx);
+
+            // the last status of an aborted scan is logged by stop()
+            if (err instanceof UsageError || err instanceof AbortedError) {
+                return cb(err);
+            }
             if (err) {
-                log.error('an error occurred during scan', {
+                ctx.log.error('an error occurred during scan', {
                     error: { message: err.message },
                 });
-                logProgress('last status');
-                process.exit(1);
-            } else {
-                logProgress('completed scan');
-                if (status.objectsWithMissingKeys) {
-                    process.exit(101);
-                }
-                if (status.objectsWithDupKeys) {
-                    process.exit(102);
-                }
-                if (status.objectsWithEmptyMetadata) {
-                    process.exit(104);
-                }
-                if (status.objectsWithBrokenMetadata) {
-                    process.exit(105);
-                }
-                if (status.objectsErrors) {
-                    process.exit(103);
-                }
-                process.exit(0);
+                logProgress(ctx, 'last status');
+                return cb(err);
             }
+            logProgress(ctx, 'completed scan');
+            return cb(null, getExitCode(ctx.status));
         },
     );
+}
+
+/**
+ * Release the resources that would keep the process alive
+ *
+ * @param {object} ctx - scan context
+ * @return {undefined}
+ */
+function releaseResources(ctx) {
+    clearInterval(ctx.progressTimer);
+    ctx.httpAgent.destroy();
+}
+
+/**
+ * Stop a running scan, logging its last status
+ *
+ * Called when ctx.signal is aborted: in-flight requests are aborted
+ * by the signal, and the scan functions stop with an AbortedError.
+ * The scan is not meant to be resumed afterwards.
+ *
+ * @param {object} ctx - scan context
+ * @return {undefined}
+ */
+function stop(ctx) {
+    if (ctx.digestsStream) {
+        ctx.digestsStream.destroy();
+    }
+    ctx.log.info('stopping execution');
+    logProgress(ctx, 'last status');
+    releaseResources(ctx);
+}
+
+/**
+ * Scan the metadata of objects, see USAGE for details
+ *
+ * @param {object} params - parameters
+ * @param {string[]} [params.argv] - command-line arguments,
+ * including the node executable and script path (e.g. process.argv)
+ * @param {object} [params.env] - environment variables
+ * (e.g. process.env)
+ * @param {AbortSignal} [params.signal] - signal to stop the scan:
+ * when aborted, the scan logs its last status and the returned
+ * promise is rejected with the abort reason once the scan has
+ * stopped
+ * @param {stream.Readable} [params.stdin] - input stream of objects
+ * to scan with the "keysFromStdin" option, defaults to process.stdin
+ * @param {werelogs.Logger} [params.logger] - logger, defaults to a
+ * "s3utils:metadataScan" logger
+ * @return {Promise<object>} - resolves with { status, exitCode }
+ * when the scan completes, where "status" holds the scan counters
+ * and "exitCode" is the process exit code reflecting the scan
+ * results (see getExitCode()); rejects with a UsageError on invalid
+ * options, or with another error if the scan could not complete
+ */
+function metadataScan({
+    argv = [],
+    env = {},
+    signal,
+    stdin = process.stdin,
+    logger = new Logger('s3utils:metadataScan'),
+} = {}) {
+    return new Promise((resolve, reject) => {
+        if (signal && signal.aborted) {
+            return reject(signal.reason);
+        }
+        let config;
+        try {
+            config = getConfig({ env, argv });
+        } catch (err) {
+            return reject(new UsageError(err.message));
+        }
+        let ctx;
+        try {
+            ctx = createScanContext(config, logger, stdin, signal);
+        } catch (err) {
+            logger.error('error initializing scan', {
+                error: { message: err.message },
+            });
+            return reject(err);
+        }
+        // registered before any other abort listener from the scan
+        // functions, so that the last status is logged first
+        const onAbort = () => stop(ctx);
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        return main(ctx, (err, exitCode) => {
+            if (signal) {
+                signal.removeEventListener('abort', onAbort);
+            }
+            if (err instanceof AbortedError) {
+                return reject(signal.reason);
+            }
+            if (err) {
+                return reject(err);
+            }
+            return resolve({ status: ctx.status, exitCode });
+        });
+    });
 }
 
 // Run the scan and wire up signal handlers only when this file is launched
 // as a CLI. Skip both when a test requires the file as a module — otherwise
 // the SIGINT / SIGTERM handlers would register against the Jest worker
-// process and `stop()` could silently exit it on signal (which would mask
-// CI timeouts as passing runs).
+// process and silently exit it on signal (which would mask CI timeouts as
+// passing runs).
 if (require.main === module) {
-    main();
-    process.on('SIGINT', stop);
-    process.on('SIGHUP', stop);
-    process.on('SIGQUIT', stop);
-    process.on('SIGTERM', stop);
-}
-
-function stop() {
-    if (digestsStream) {
-        digestsStream.destroy();
+    if (isHelpRequested(process.argv.slice(2))) {
+        console.log(USAGE);
+        process.exit(0);
     }
-    log.info('stopping execution');
-    logProgress('last status');
-    process.exit(0);
+    const abortController = new AbortController();
+    for (const signal of ['SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGTERM']) {
+        process.on(signal, () => {
+            // abort listeners run synchronously, so the last status
+            // is logged before exiting
+            abortController.abort();
+            process.exit(0);
+        });
+    }
+    metadataScan({
+        argv: process.argv,
+        env: process.env,
+        signal: abortController.signal,
+    }).then(
+        ({ exitCode }) => process.exit(exitCode),
+        err => {
+            if (err instanceof UsageError) {
+                console.error(`ERROR: ${err.message}`);
+                console.error(USAGE);
+            }
+            process.exit(1);
+        },
+    );
 }
 
 module.exports = {
+    metadataScan,
+    UsageError,
+    AbortedError,
     httpRequest,
-    status,
-    log,
+    createScanStatus,
     logProgress,
+    getExitCode,
 };
