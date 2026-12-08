@@ -87,7 +87,7 @@ const SCAN_ISSUES = [
         counter: 'objectsWithBrokenMetadata',
         logField: 'haveBrokenMetadata',
         exitCode: 105,
-        description: 'objects with broken metadata (invalid location array)',
+        description: 'objects with broken metadata (missing or invalid content-length, or invalid location array)',
     },
     {
         counter: 'objectsWithDupVersionIds',
@@ -715,17 +715,21 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
 
 /**
  * Tell how the data of an object version is to be checked, counting
- * objects whose locations are not to be checked
+ * objects whose locations are not to be checked, and reporting a
+ * missing or invalid "content-length" as broken metadata
  *
  * @param {object} ctx - scan context
+ * @param {string} objectUrl - URL of the object version
  * @param {object} md - parsed metadata, as returned by parseMetadata()
  * @return {string} - one of:
  * - "skip": not to be checked, i.e. a Place Holder Delete (PHD), not
- *   counted, or a non-MPU object with --mpu-only, counted as skipped
+ *   counted, a non-MPU object with --mpu-only, counted as skipped, or
+ *   an object with a missing or invalid "content-length", counted as
+ *   scanned with broken metadata
  * - "empty": empty object, counted as scanned
  * - "locations": its locations are to be checked
  */
-function getDataCheck(ctx, md) {
+function getDataCheck(ctx, objectUrl, md) {
     if (md.isPHD) {
         return 'skip';
     }
@@ -734,7 +738,19 @@ function getDataCheck(ctx, md) {
         ctx.status.objectsSkipped += 1;
         return 'skip';
     }
-    if (md['content-length'] === 0) {
+    const contentLength = md['content-length'];
+    if (!Number.isInteger(contentLength) || contentLength < 0) {
+        ctx.log.error(
+            contentLength === undefined
+                ? 'object with missing content-length found'
+                : 'object with invalid content-length found',
+            { objectUrl, contentLength },
+        );
+        ctx.status.objectsScanned += 1;
+        ctx.status.objectsWithBrokenMetadata += 1;
+        return 'skip';
+    }
+    if (contentLength === 0) {
         ctx.status.objectsScanned += 1;
         return 'empty';
     }
@@ -771,11 +787,12 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
         if (err || !md) {
             return cb(err);
         }
-        if (getDataCheck(ctx, md) !== 'locations') {
+        const objectUrl = getObjectURL(bucket, itemKey);
+        if (getDataCheck(ctx, objectUrl, md) !== 'locations') {
             return cb();
         }
         const locations = md.location;
-        return checkSproxydKeys(ctx, getObjectURL(bucket, itemKey), locations, checkErr => {
+        return checkSproxydKeys(ctx, objectUrl, locations, checkErr => {
             if (checkErr) {
                 return cb(checkErr);
             }
@@ -875,7 +892,7 @@ function listBucketIter(ctx, bucket, cb) {
                     });
                 }
 
-                switch (getDataCheck(ctx, md)) {
+                switch (getDataCheck(ctx, objectUrl, md)) {
                 case 'skip':
                     ctx.findDuplicateSproxydKeys.skipVersion();
                     return itemDone();
