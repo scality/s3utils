@@ -441,9 +441,11 @@ that:
    that is truncated (valid JSON up to its end)
 4. object metadata has no whitespace after the JSON object, as can be
    added by a manual edit of the metadata
+5. object metadata does not only hold an "infinite" version ID and
+   "isNull", e.g. `{"versionId":"99999999999999999999RG001  ","isNull":true}`
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2) or S3C-11340 (3).
+(1), S3C-5987 (2), S3C-11340 (3) or S3C-9356 (5).
 
 With `--check-missing-sproxyd-keys` (or `CHECK_MISSING_SPROXYD_KEYS=1`),
 it also verifies that all sproxyd keys referenced by objects exist on
@@ -541,6 +543,8 @@ log line gives all the counters.
       found objects sharing sproxyd keys with other objects
   104
       found objects with empty metadata
+  111
+      found objects with metadata holding only an "infinite" version ID and "isNull"
   105
       found objects with broken metadata (invalid location array)
   107
@@ -637,6 +641,10 @@ Logged fields:
 
 * **haveEmptyMetadata**: number of objects found with an empty metadata
     blob i.e. `{}`
+
+* **haveInfiniteVersionIdStub**: number of object versions found with
+  a metadata blob only holding an "infinite" version ID and
+  `"isNull": true`
 
 * **haveBrokenMetadata**: number of object versions found with an
   invalid location array
@@ -837,6 +845,26 @@ jq -r "${JQ_SCRIPT}" verifyBucketSproxydKeys.log | while read url; do
 done
 ```
 
+```
+object with only an infinite version ID and isNull in metadata found
+```
+
+This message is reported when the metadata blob of an object version
+only holds an "infinite" version ID and `"isNull": true`, e.g.
+`{"versionId":"99999999999999999999RG001  ","isNull":true}`. Such
+entries are left by an unidentified bug (S3C-9356), and do not
+describe an object.
+
+Such objects are not checked further. Each stored entry is reported,
+including a versioned key with the same content as its master key.
+Other versions of the same object are scanned normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+- **versionId**: the infinite version ID found in the metadata
 
 # Compare follower's databases against leader view
 

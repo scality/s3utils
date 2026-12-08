@@ -473,6 +473,7 @@ describe('metadataScan', () => {
                 haveMalformedMetadata: 0,
                 haveDupKeys: 0,
                 haveEmptyMetadata: 0,
+                haveInfiniteVersionIdStub: 0,
                 haveBrokenMetadata: 0,
                 haveDupVersionIds: 0,
                 haveTrailingWhitespace: 0,
@@ -520,6 +521,40 @@ describe('metadataScan', () => {
             const emptyLogs = findLogs(logs, 'object with empty metadata found');
             expect(emptyLogs).toHaveLength(1);
             expect(emptyLogs[0].data.objectUrl).toBe(`s3://${bucket}/empty-md`);
+        });
+
+        it('should detect objects with only an infinite version ID and isNull in metadata', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            const stubMD = { versionId: '99999999999999999999RG001  ', isNull: true };
+            const bucket = await setupBucket({
+                // each stored entry is reported
+                'stub': stubMD,
+                'stub\u000099999999999999999999RG001  ': stubMD,
+                // other versions of the same object are scanned normally
+                'stub\0v1': objectMD([key1], { versionId: 'v1' }),
+                'regular': objectMD([key2]),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(111);
+            expect(status).toMatchObject({
+                objectsScanned: 4,
+                objectsWithInfiniteVersionIdStub: 2,
+                objectsWithBrokenMetadata: 0,
+                objectsErrors: 0,
+            });
+            const stubLogs = findLogs(logs, 'object with only an infinite version ID and isNull in metadata found');
+            expect(stubLogs.map(entry => entry.data)).toEqual([
+                { objectUrl: `s3://${bucket}/stub`, versionId: '99999999999999999999RG001  ' },
+                {
+                    objectUrl: `s3://${bucket}/stub%0099999999999999999999RG001%20%20`,
+                    versionId: '99999999999999999999RG001  ',
+                },
+            ]);
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD ')).sort()).toEqual(
+                [key1, key2].map(key => `HEAD /${fakeSproxyd.alias}/${key}`).sort(),
+            );
         });
 
         it('should detect objects with truncated or malformed metadata', async () => {
