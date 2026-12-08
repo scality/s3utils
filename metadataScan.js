@@ -462,21 +462,84 @@ function reportTrailingWhitespace(ctx, objectUrl, value) {
 }
 
 /**
+ * Replace the parsed version ID of a master key whose metadata has
+ * more than one "versionId" field, which is the last one, with the
+ * first one, assumed legit, to allow correct skipping of version keys
+ *
+ * @param {string} value - metadata blob
+ * @param {object} md - parsed metadata, updated with the first
+ * version ID if there are several
+ * @return {string[]} - version IDs found in the metadata blob
+ */
+function keepFirstVersionId(value, md) {
+    const versionIds = Array.from(value.matchAll(/"versionId":"([^"]*)"/g), match => match[1]);
+    if (versionIds.length > 1) {
+        // eslint-disable-next-line no-param-reassign
+        md.versionId = versionIds[0];
+    }
+    return versionIds;
+}
+
+/**
+ * Report a master key whose metadata has more than one "versionId"
+ * field, if it does, and keep the first one, see keepFirstVersionId():
+ * the object is otherwise scanned normally
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {string} key - master key
+ * @param {string} value - metadata blob
+ * @param {object} md - parsed metadata, updated with the first
+ * version ID if there are several
+ * @return {undefined}
+ */
+function reportDupVersionIds(ctx, bucket, key, value, md) {
+    const versionIds = keepFirstVersionId(value, md);
+    if (versionIds.length > 1) {
+        ctx.log.error('object master metadata with duplicate "versionId" field found', {
+            objectUrl: getObjectURL(bucket, key),
+            firstVersionId: versionIds[0],
+            versionedKeyUrl: getObjectURL(bucket, `${key}\0${versionIds[0]}`),
+        });
+        ctx.status.objectsWithDupVersionIds += 1;
+    }
+}
+
+/**
  * Run the sanity checks that apply to the metadata of any stored
  * entry, reporting the issues found
  *
  * Called on each stored entry, including versioned keys otherwise
  * skipped as already processed with their master key, as each may
- * have been edited.
+ * have been edited. Listing entries whose location may have been
+ * trimmed are checked from their fetched metadata instead.
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
  * @param {string} key - object key, may be a versioned key
  * @param {string} value - metadata blob, a valid JSON object
- * @return {undefined}
+ * @param {object} md - parsed metadata, as returned by parseMetadata(),
+ * updated with the first version ID of a master key if there are several
+ * @return {boolean} - true if the object version is to be checked
+ * further, false if it was reported and counted as scanned. For a
+ * master key, the version ID cannot then be known: its versioned key,
+ * if any, is scanned on its own
  */
-function checkMetadata(ctx, bucket, key, value) {
-    reportTrailingWhitespace(ctx, getObjectURL(bucket, key), value);
+function checkMetadata(ctx, bucket, key, value, md) {
+    const objectUrl = getObjectURL(bucket, key);
+    reportTrailingWhitespace(ctx, objectUrl, value);
+    if (value === '{}') {
+        ctx.log.error('object with empty metadata found', {
+            objectUrl,
+        });
+        ctx.status.objectsScanned += 1;
+        ctx.status.objectsWithEmptyMetadata += 1;
+        return false;
+    }
+    if (!key.includes('\0')) {
+        reportDupVersionIds(ctx, bucket, key, value, md);
+    }
+    return true;
 }
 
 /**
@@ -491,7 +554,8 @@ function checkMetadata(ctx, bucket, key, value) {
  * @param {string} key - object key, may be a versioned key
  * @param {function} cb - callback(err, md): err is only an
  * AbortedError; md is the parsed metadata, unset if it could not be
- * fetched or is invalid
+ * fetched, is invalid or is not to be checked further, see
+ * checkMetadata()
  * @return {undefined}
  */
 function fetchAndCheckMetadata(ctx, bucket, key, cb) {
@@ -514,8 +578,11 @@ function fetchAndCheckMetadata(ctx, bucket, key, cb) {
             reportMetadataParseError(ctx, objectUrl, value, parseResult);
             return cb();
         }
-        checkMetadata(ctx, bucket, key, value);
-        return cb(null, parseResult.md);
+        const { md } = parseResult;
+        if (!checkMetadata(ctx, bucket, key, value, md)) {
+            return cb();
+        }
+        return cb(null, md);
     });
 }
 
@@ -658,6 +725,19 @@ function getDataCheck(ctx, md) {
 }
 
 /**
+ * Tell whether the location of an object version may have been
+ * trimmed from its listing entry, as bucketd does for big metadata,
+ * e.g. of MPUs with many parts
+ *
+ * @param {object} md - parsed metadata of the listing entry
+ * @return {boolean} - true if its full metadata is to be fetched
+ */
+function mayHaveTrimmedLocation(md) {
+    const contentLength = md['content-length'];
+    return !md.location && !md.isPHD && Number.isInteger(contentLength) && contentLength > 0;
+}
+
+/**
  * Fetch the metadata of an object from bucketd and check it
  *
  * @param {object} ctx - scan context
@@ -688,7 +768,7 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
 }
 
 function listBucketIter(ctx, bucket, cb) {
-    const { config, log, status, digestsStream } = ctx;
+    const { config, status, digestsStream } = ctx;
     const url = getBucketdURL(config.bucketdHostport, {
         Bucket: bucket,
         MaxKeys: config.listingLimit,
@@ -723,29 +803,21 @@ function listBucketIter(ctx, bucket, cb) {
                     return itemDone();
                 }
                 const { md } = parseResult;
-                checkMetadata(ctx, bucket, item.key, item.value);
+                // listing entries whose location may have been trimmed
+                // are checked from their fetched metadata, so that
+                // issues are reported once. Their version ID is still
+                // used to skip versioned keys, as fetching is
+                // asynchronous.
+                const fetchFullMetadata = mayHaveTrimmedLocation(md);
+                if (!fetchFullMetadata && !checkMetadata(ctx, bucket, item.key, item.value, md)) {
+                    ctx.findDuplicateSproxydKeys.skipVersion();
+                    return itemDone();
+                }
                 if (vidSepPos === -1) {
-                    const reVersionIds = /"versionId":"([^"]*)"/g;
-                    const versionIds = [];
-                    while (true) {
-                        const reVersionIdMatch = reVersionIds.exec(item.value);
-                        if (!reVersionIdMatch) {
-                            break;
-                        }
-                        versionIds.push(reVersionIdMatch[1]);
-                    }
-                    if (versionIds.length > 1) {
-                        const versionedKey = `${item.key}\0${versionIds[0]}`;
-                        const versionedKeyUrl = getObjectURL(bucket, versionedKey);
-                        log.error('object master metadata with duplicate "versionId" field found', {
-                            objectUrl,
-                            firstVersionId: versionIds[0],
-                            versionedKeyUrl,
-                        });
-                        status.objectsWithDupVersionIds += 1;
-                        // replace with the (assumed legit) first version
-                        // ID to allow correct skipping of version keys
-                        md.versionId = versionIds[0];
+                    if (fetchFullMetadata) {
+                        // duplicate "versionId" fields are reported from
+                        // the fetched metadata
+                        keepFirstVersionId(item.value, md);
                     }
                     ctx.lastMasterKey = item.key;
                     ctx.lastMasterVersionId = md.versionId;
@@ -758,25 +830,32 @@ function listBucketIter(ctx, bucket, cb) {
                         // we have already processed this versioned key as
                         // the master key, so skip it
                         ctx.findDuplicateSproxydKeys.skipVersion();
-                        // without a location, the listing entry may
-                        // have been re-serialized by bucketd: check
-                        // the stored blob, unless the entry has
-                        // trailing whitespace, hence is the stored blob
-                        if (md['content-length'] > 0 && !md.location && !hasTrailingWhitespace(item.value)) {
+                        // its stored metadata is still to be checked,
+                        // if not done above from the listing entry
+                        if (fetchFullMetadata) {
                             return fetchAndCheckMetadata(ctx, bucket, item.key, checkErr => itemDone(checkErr));
                         }
                         return itemDone();
                     }
                 }
 
-                if (item.value === '{}') {
-                    log.error('object with empty metadata found', {
-                        objectUrl,
+                if (fetchFullMetadata) {
+                    return fetchAndCheckObject(ctx, bucket, item.key, (checkErr, location) => {
+                        if (checkErr) {
+                            return itemDone(checkErr);
+                        }
+                        if (location && digestsStream) {
+                            // thanks to preservation of JS object attribute
+                            // order, we can attach the locations array and
+                            // reconstruct the metadata blob to match what is
+                            // stored in the DB on disk. This is needed for
+                            // the block digests to have a chance to match.
+                            const fullMdBlob = JSON.stringify(Object.assign(md, { location }));
+                            return itemDone(null, { key: digestKey, value: fullMdBlob });
+                        }
+                        // if there was an error fetching locations, just ignore the entry
+                        return itemDone();
                     });
-                    status.objectsScanned += 1;
-                    status.objectsWithEmptyMetadata += 1;
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    return itemDone();
                 }
 
                 switch (getDataCheck(ctx, md)) {
@@ -793,38 +872,11 @@ function listBucketIter(ctx, bucket, cb) {
                     break;
                 }
 
-                // big MPUs may not have their location in the listing
-                // result, we need to fetch the locations array from
-                // bucketd explicitly in this case
-                if (md.location) {
-                    return checkSproxydKeys(ctx, objectUrl, md.location, checkErr => {
-                        if (checkErr) {
-                            return itemDone(checkErr);
-                        }
-                        return itemDone(null, { key: digestKey, value: item.value });
-                    });
-                }
-                // Trailing whitespace is reported once: bucketd trims
-                // the location of big metadata from listing entries
-                // and re-serializes them without trailing whitespace,
-                // so it is only found in the fetched metadata. It is
-                // reported twice only for small metadata without
-                // location, already reported as broken metadata.
-                return fetchAndCheckObject(ctx, bucket, item.key, (checkErr, location) => {
+                return checkSproxydKeys(ctx, objectUrl, md.location, checkErr => {
                     if (checkErr) {
                         return itemDone(checkErr);
                     }
-                    if (location && digestsStream) {
-                        // thanks to preservation of JS object attribute
-                        // order, we can attach the locations array and
-                        // reconstruct the metadata blob to match what is
-                        // stored in the DB on disk. This is needed for
-                        // the block digests to have a chance to match.
-                        const fullMdBlob = JSON.stringify(Object.assign(md, { location }));
-                        return itemDone(null, { key: digestKey, value: fullMdBlob });
-                    }
-                    // if there was an error fetching locations, just ignore the entry
-                    return itemDone();
+                    return itemDone(null, { key: digestKey, value: item.value });
                 });
             },
             (itemsErr, items) => {
