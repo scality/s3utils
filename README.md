@@ -724,6 +724,40 @@ and is counted in **errors**.
 Logged fields: same as for "sproxyd check reported unreadable key".
 
 ```
+sproxyd check error
+```
+
+This message is reported when an sproxyd key could not be checked
+because of a connection error to sproxyd. It may be transient, and is
+counted in **errors**.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+- **sproxydKey**: sproxyd key that could not be checked
+
+- **error**: error, as `{ "message": "..." }`
+
+```
+error fetching object locations array
+```
+
+This message is reported when the metadata of an object version could
+not be fetched from bucketd: for objects read from stdin, or for
+objects whose locations are not in the listing result (big MPUs). It
+may be transient, and is counted in **errors**. It is also reported
+for objects read from stdin that do not exist.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+- **error**: error, as `{ "message": "..." }`
+
+```
 object with truncated metadata found
 ```
 
@@ -895,6 +929,40 @@ Logged fields:
   `s3://bucket/object[%00UrlEncodedVersionId]`
 
 - **contentLength**: value of the "content-length" attribute
+
+```
+object with non-zero content-length has invalid or empty location data
+```
+
+This message is reported when an object version with a non-zero
+"content-length" has a location attribute that is not an array, or an
+empty array. It is counted in **haveBrokenMetadata**.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+- **locations**: value of the location attribute, if any
+
+- **locationType**: JavaScript type of the location attribute
+
+```
+object master metadata with duplicate "versionId" field found
+```
+
+This message is reported when the metadata of a master key has more
+than one "versionId" field. The first one is assumed to be the version
+ID of the master key, and the object is otherwise scanned normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected master key: `s3://bucket/object`
+
+- **firstVersionId**: first version ID found in the metadata
+
+- **versionedKeyUrl**: URL of the versioned key matching the first
+  version ID: `s3://bucket/object%00UrlEncodedVersionId`
 
 # Compare follower's databases against leader view
 
