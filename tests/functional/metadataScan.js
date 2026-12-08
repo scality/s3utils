@@ -759,6 +759,43 @@ describe('metadataScan', () => {
             ]);
         });
 
+        it('should detect objects with a missing or invalid content-length', async () => {
+            const [key1, key2, key3, key4] = newSproxydKeys(4);
+            const noContentLengthMD = objectMD([key1]);
+            delete noContentLengthMD['content-length'];
+            const bucket = await setupBucket({
+                'no-content-length': noContentLengthMD,
+                'string-content-length': objectMD([key2], { 'content-length': '1' }),
+                'negative-content-length': objectMD([key3], { 'content-length': -1 }),
+                // PHDs have no content-length
+                'phd': { isPHD: true },
+                'regular': objectMD([key4]),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(105);
+            expect(status).toMatchObject({
+                objectsScanned: 4,
+                objectsWithBrokenMetadata: 3,
+            });
+            expect(findLogs(logs, 'object with missing content-length found').map(entry => entry.data)).toEqual([
+                { objectUrl: `s3://${bucket}/no-content-length` },
+            ]);
+            expect(
+                findLogs(logs, 'object with invalid content-length found')
+                    .map(entry => entry.data)
+                    .sort((a, b) => a.objectUrl.localeCompare(b.objectUrl)),
+            ).toEqual([
+                { objectUrl: `s3://${bucket}/negative-content-length`, contentLength: -1 },
+                { objectUrl: `s3://${bucket}/string-content-length`, contentLength: '1' },
+            ]);
+            // the locations of objects with broken metadata are not checked
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD '))).toEqual([
+                `HEAD /${fakeSproxyd.alias}/${key4}`,
+            ]);
+        });
+
         it('should only scan MPU objects with --mpu-only', async () => {
             const [key1, key2, key3] = newSproxydKeys(3);
             const bucket = await setupBucket({
