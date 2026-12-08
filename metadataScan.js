@@ -588,6 +588,34 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
 }
 
 /**
+ * Tell how the data of an object version is to be checked, counting
+ * objects whose locations are not to be checked
+ *
+ * @param {object} ctx - scan context
+ * @param {object} md - parsed metadata, as returned by parseMetadata()
+ * @return {string} - one of:
+ * - "skip": not to be checked, i.e. a Place Holder Delete (PHD), not
+ *   counted, or a non-MPU object with --mpu-only, counted as skipped
+ * - "empty": empty object, counted as scanned
+ * - "locations": its locations are to be checked
+ */
+function getDataCheck(ctx, md) {
+    if (md.isPHD) {
+        return 'skip';
+    }
+    const isNotMPU = md['content-md5'] && md['content-md5'].indexOf('-') === -1;
+    if (ctx.config.mpuOnly && isNotMPU) {
+        ctx.status.objectsSkipped += 1;
+        return 'skip';
+    }
+    if (md['content-length'] === 0) {
+        ctx.status.objectsScanned += 1;
+        return 'empty';
+    }
+    return 'locations';
+}
+
+/**
  * Fetch the metadata of an object from bucketd and check it
  *
  * @param {object} ctx - scan context
@@ -595,7 +623,8 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
  * @param {string} itemKey - object key, may be a versioned key
  * @param {function} cb - callback(err, locations): err is only an
  * AbortedError; locations is the locations array of the object, unset
- * if its metadata could not be fetched or is invalid
+ * if its metadata could not be fetched or is invalid, or if its
+ * locations are not to be checked, see getDataCheck()
  * @return {undefined}
  */
 function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
@@ -618,8 +647,12 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
             reportMetadataParseError(ctx, objectUrl, value, parseResult);
             return cb();
         }
+        const { md } = parseResult;
         checkMetadata(ctx, bucket, itemKey, value);
-        const locations = parseResult.md.location;
+        if (getDataCheck(ctx, md) !== 'locations') {
+            return cb();
+        }
+        const locations = md.location;
         return checkSproxydKeys(ctx, objectUrl, locations, checkErr => {
             if (checkErr) {
                 return cb(checkErr);
@@ -714,28 +747,18 @@ function listBucketIter(ctx, bucket, cb) {
                     return itemDone();
                 }
 
-                if (md.isPHD) {
-                    // object is a Place Holder Delete (PHD)
+                switch (getDataCheck(ctx, md)) {
+                case 'skip':
                     ctx.findDuplicateSproxydKeys.skipVersion();
                     return itemDone();
-                }
-
-                const isNotMPU = md['content-md5'] && md['content-md5'].indexOf('-') === -1;
-
-                if (config.mpuOnly && isNotMPU) {
-                    // not an MPU object
-                    status.objectsSkipped += 1;
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    return itemDone();
-                }
-
-                if (md['content-length'] === 0) {
-                    // empty object
-                    status.objectsScanned += 1;
+                case 'empty':
                     ctx.findDuplicateSproxydKeys.skipVersion();
                     // empty objects should be included in the digest,
                     // hence returning their metadata to the map results
                     return itemDone(null, { key: digestKey, value: item.value });
+                default:
+                    // "locations": checked below
+                    break;
                 }
 
                 // big MPUs may not have their location in the listing

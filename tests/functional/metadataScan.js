@@ -1163,5 +1163,33 @@ describe('metadataScan', () => {
             expect(fetchErrorLogs[0].data.objectUrl).toBe(`s3://${bucket}/does-not-exist`);
             expect(findLogs(logs, 'missing "bucket" attribute in JSON stream item')).toHaveLength(1);
         });
+
+        it('should not check the locations of PHDs and non-MPU objects with --mpu-only', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            const bucket = await setupBucket({
+                phd: { isPHD: true },
+                regular: objectMD([key1]),
+                mpu: mpuObjectMD([key2]),
+            });
+            const stdin = Readable.from(['phd', 'regular', 'mpu'].map(key => `${JSON.stringify({ bucket, key })}\n`));
+
+            const { status, exitCode, logs } = await runScan(
+                ['--keys-from-stdin', '--mpu-only', '--check-missing-sproxyd-keys'],
+                { stdin },
+            );
+
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({
+                // mpu
+                objectsScanned: 1,
+                // regular
+                objectsSkipped: 1,
+                objectsWithBrokenMetadata: 0,
+            });
+            expect(logs.filter(entry => entry.level === 'error')).toEqual([]);
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD '))).toEqual([
+                `HEAD /${fakeSproxyd.alias}/${key2}`,
+            ]);
+        });
     });
 });
