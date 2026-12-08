@@ -546,7 +546,7 @@ log line gives all the counters.
   111
       found objects with metadata holding only an "infinite" version ID and "isNull"
   105
-      found objects with broken metadata (invalid location array)
+      found objects with broken metadata (missing or invalid content-length, or invalid location array)
   107
       found objects with a duplicate "versionId" metadata field
   110
@@ -646,8 +646,9 @@ Logged fields:
   a metadata blob only holding an "infinite" version ID and
   `"isNull": true`
 
-* **haveBrokenMetadata**: number of object versions found with an
-  invalid location array
+* **haveBrokenMetadata**: number of object versions found with a
+  missing or invalid "content-length" (not a non-negative integer),
+  or with an invalid location array
 
 * **haveDupVersionIds**: number of objects found with a duplicate
   "versionId" field in their master metadata
@@ -865,6 +866,35 @@ Logged fields:
   `s3://bucket/object[%00UrlEncodedVersionId]`
 
 - **versionId**: the infinite version ID found in the metadata
+
+```
+object with missing content-length found
+```
+
+This message is reported when the metadata of an object version has
+no "content-length" attribute, Place Holder Deletes (PHDs) excepted.
+It is counted in **haveBrokenMetadata**, and its locations are not
+checked.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+```
+object with invalid content-length found
+```
+
+This message is reported when the "content-length" attribute of an
+object version is not a non-negative integer (e.g. a string). It is
+handled as a missing content-length.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+- **contentLength**: value of the "content-length" attribute
 
 # Compare follower's databases against leader view
 
