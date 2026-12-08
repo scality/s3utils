@@ -13,7 +13,7 @@ const getObjectURL = require('./MetadataScan/getObjectURL');
 const getBucketdURL = require('./MetadataScan/getBucketdURL');
 const FindDuplicateSproxydKeys = require('./MetadataScan/FindDuplicateSproxydKeys');
 const validateLocations = require('./MetadataScan/validateLocations');
-const { parseMetadata, hasTrailingWhitespace } = require('./MetadataScan/parseMetadata');
+const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = require('./MetadataScan/parseMetadata');
 const AbortedError = require('./MetadataScan/AbortedError');
 const httpRequest = require('./MetadataScan/httpRequest');
 const getJSON = require('./MetadataScan/getJSON');
@@ -78,6 +78,12 @@ const SCAN_ISSUES = [
         description: 'objects with empty metadata',
     },
     {
+        counter: 'objectsWithInfiniteVersionIdStub',
+        logField: 'haveInfiniteVersionIdStub',
+        exitCode: 111,
+        description: 'objects with metadata holding only an "infinite" version ID and "isNull"',
+    },
+    {
         counter: 'objectsWithBrokenMetadata',
         logField: 'haveBrokenMetadata',
         exitCode: 105,
@@ -124,9 +130,11 @@ that:
    that is truncated (valid JSON up to its end)
 4. object metadata has no whitespace after the JSON object, as can be
    added by a manual edit of the metadata
+5. object metadata does not only hold an "infinite" version ID and
+   "isNull", e.g. {"versionId":"99999999999999999999RG001  ","isNull":true}
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2) or S3C-11340 (3).
+(1), S3C-5987 (2), S3C-11340 (3) or S3C-9356 (5).
 
 With --check-missing-sproxyd-keys, it also verifies that all sproxyd
 keys referenced by objects exist on the RING, which can help to
@@ -533,6 +541,15 @@ function checkMetadata(ctx, bucket, key, value, md) {
         });
         ctx.status.objectsScanned += 1;
         ctx.status.objectsWithEmptyMetadata += 1;
+        return false;
+    }
+    if (isInfiniteVersionIdStub(md)) {
+        ctx.log.error('object with only an infinite version ID and isNull in metadata found', {
+            objectUrl,
+            versionId: md.versionId,
+        });
+        ctx.status.objectsScanned += 1;
+        ctx.status.objectsWithInfiniteVersionIdStub += 1;
         return false;
     }
     if (!key.includes('\0')) {
@@ -1189,7 +1206,7 @@ if (require.main === module) {
             // is logged before exiting
             abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
             // shell convention, to tell an interrupted scan from a
-            // completed one (0 or 101-110) and from a failed one (1)
+            // completed one (0 or 101-111) and from a failed one (1)
             process.exit(128 + os.constants.signals[signal]);
         });
     }
