@@ -682,11 +682,46 @@ describe('metadataScan', () => {
                 objectsWithDupVersionIds: 1,
             });
             const dupLogs = findLogs(logs, 'object master metadata with duplicate "versionId" field found');
-            expect(dupLogs).toHaveLength(1);
-            expect(dupLogs[0].data).toMatchObject({
-                objectUrl: `s3://${bucket}/versioned`,
-                firstVersionId: 'v2',
+            expect(dupLogs.map(entry => entry.data)).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/versioned`,
+                    firstVersionId: 'v2',
+                    versionedKeyUrl: `s3://${bucket}/versioned%00v2`,
+                },
+            ]);
+        });
+
+        it('should detect a duplicate "versionId" field in fetched master key metadata', async () => {
+            const noLocationMD = objectMD(newSproxydKeys(1), { versionId: 'v1' });
+            delete noLocationMD.location;
+            const bucket = await setupBucket({
+                // fetched as its location may have been trimmed from
+                // the listing, and reported once
+                'no-location': JSON.stringify(noLocationMD).replace(/}$/, ',"versionId":"v2"}'),
+                // skipped, as the first version ID is kept before
+                // fetching the metadata of the master key
+                'no-location\0v1': noLocationMD,
             });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            // the fetched metadata have no location either, as it was
+            // never stored, so they are reported as broken metadata,
+            // which take precedence in the exit code
+            expect(exitCode).toBe(105);
+            expect(status).toMatchObject({
+                objectsScanned: 1,
+                objectsWithDupVersionIds: 1,
+                objectsWithBrokenMetadata: 1,
+            });
+            const dupLogs = findLogs(logs, 'object master metadata with duplicate "versionId" field found');
+            expect(dupLogs.map(entry => entry.data)).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/no-location`,
+                    firstVersionId: 'v1',
+                    versionedKeyUrl: `s3://${bucket}/no-location%00v1`,
+                },
+            ]);
         });
 
         it('should only scan MPU objects with --mpu-only', async () => {
@@ -1190,6 +1225,43 @@ describe('metadataScan', () => {
             expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD '))).toEqual([
                 `HEAD /${fakeSproxyd.alias}/${key2}`,
             ]);
+        });
+
+        it('should detect empty metadata and duplicate "versionId" fields of the objects given as input', async () => {
+            const bucket = await setupBucket({
+                'empty-md': '{}',
+                'versioned': JSON.stringify(objectMD(newSproxydKeys(1), { versionId: 'v1' })).replace(
+                    /}$/,
+                    ',"versionId":"v2"}',
+                ),
+                // empty object, not to be reported
+                'empty': objectMD([], { 'content-length': 0, 'location': null }),
+            });
+            const stdin = Readable.from(
+                [
+                    { bucket, key: 'empty-md' },
+                    { bucket, key: 'versioned' },
+                    { bucket, key: 'empty' },
+                ].map(item => `${JSON.stringify(item)}\n`),
+            );
+
+            const { status, exitCode, logs } = await runScan(['--keys-from-stdin'], { stdin });
+
+            expect(exitCode).toBe(104);
+            expect(status).toMatchObject({
+                objectsScanned: 3,
+                objectsWithEmptyMetadata: 1,
+                objectsWithDupVersionIds: 1,
+                objectsWithBrokenMetadata: 0,
+            });
+            expect(findLogs(logs, 'object with empty metadata found').map(entry => entry.data.objectUrl)).toEqual([
+                `s3://${bucket}/empty-md`,
+            ]);
+            expect(
+                findLogs(logs, 'object master metadata with duplicate "versionId" field found').map(
+                    entry => entry.data.objectUrl,
+                ),
+            ).toEqual([`s3://${bucket}/versioned`]);
         });
     });
 });
