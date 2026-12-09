@@ -21,7 +21,7 @@ class BlockDigestsStorage extends stream.Writable {
      * @param {string} [params.levelPath] - path to LevelDB database
      * to write to
      * @param {string} [params.db] - custom db object, must contain
-     * the promise-based methods "batch" and "close" of classic-level -
+     * the promise-based methods "open", "batch" and "close" of classic-level -
      * currently used for unit tests
      */
     constructor(params) {
@@ -33,8 +33,20 @@ class BlockDigestsStorage extends stream.Writable {
             this.db = db;
         }
         this.cargo = async.cargo((tasks, cb) => {
-            this.db.batch(tasks).then(() => cb(), cb);
+            this.db.batch(tasks).then(
+                () => cb(),
+                err => {
+                    this.destroy(err);
+                    cb();
+                },
+            );
         }, MAX_BATCH_SIZE);
+    }
+
+    _construct(callback) {
+        // open the db upfront, so that a db that cannot be opened
+        // makes the stream fail even if nothing gets written
+        this.db.open().then(() => callback(), callback);
     }
 
     _write(blockInfo, encoding, callback) {
@@ -61,6 +73,12 @@ class BlockDigestsStorage extends stream.Writable {
                 this.db.close().then(() => callback(), callback);
             });
         }
+    }
+
+    _destroy(err, callback) {
+        // also called after _final() through autoDestroy: closing an
+        // already closed db is a no-op
+        this.db.close().then(() => callback(err), callback);
     }
 }
 
