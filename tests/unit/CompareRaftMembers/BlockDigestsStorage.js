@@ -6,6 +6,7 @@ describe('BlockDigestsStorage', () => {
             const keysRemainingToWrite = {};
             let closeDone = false;
             const dbMock = {
+                open: async () => {},
                 batch: array => new Promise(resolve => {
                     setTimeout(() => {
                         array.forEach(item => {

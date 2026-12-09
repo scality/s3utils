@@ -139,11 +139,18 @@ function createScanContext(config, log, stdin, signal) {
         // digests stream, to create block digests from a stream of key/value pairs
         digestsStream: undefined,
         levelStream: undefined,
+        // error writing the digests output, failing the scan
+        digestsError: undefined,
     };
     if (config.listingDigestsOutputDir) {
         ctx.digestsStream = new BlockDigestsStream({ blockSize: config.listingDigestsBlockSize });
         ctx.levelStream = new BlockDigestsStorage({ levelPath: config.listingDigestsOutputDir });
         ctx.digestsStream.pipe(ctx.levelStream);
+        // the scan fails with this error, see listBucketIter() and main()
+        ctx.levelStream.on('error', err => {
+            ctx.digestsError = err;
+            ctx.digestsStream.destroy();
+        });
     }
     return ctx;
 }
@@ -235,19 +242,31 @@ function abortableCallback(ctx, stopOperation, cb) {
 }
 
 /**
- * Wait for an event to be emitted, unless the scan gets aborted first
+ * Wait for one of some events to be emitted, unless the scan gets
+ * aborted first
  *
  * @param {object} ctx - scan context
- * @param {EventEmitter} emitter - emitter of the event
- * @param {string} event - event name, must be emitted without
- * arguments (e.g. "drain" or "finish"), as they would be passed to cb
+ * @param {EventEmitter} emitter - emitter of the events
+ * @param {string|string[]} events - event name(s) to wait for
  * @param {function} cb - callback(err): err is an AbortedError if
- * the scan got aborted before the event was emitted
+ * the scan got aborted before any of the events was emitted
  * @return {undefined}
  */
-function waitForEvent(ctx, emitter, event, cb) {
-    const done = abortableCallback(ctx, () => emitter.off(event, done), cb);
-    emitter.once(event, done);
+function waitForEvent(ctx, emitter, events, cb) {
+    const eventNames = [].concat(events);
+    const removeListeners = () => {
+        for (const event of eventNames) {
+            emitter.off(event, onEvent);
+        }
+    };
+    const done = abortableCallback(ctx, removeListeners, cb);
+    function onEvent() {
+        removeListeners();
+        done();
+    }
+    for (const event of eventNames) {
+        emitter.on(event, onEvent);
+    }
 }
 
 /**
@@ -618,6 +637,9 @@ function listBucketIter(ctx, bucket, cb) {
                     // only an AbortedError is passed here
                     return cb(itemsErr);
                 }
+                if (ctx.digestsError) {
+                    return cb(ctx.digestsError);
+                }
                 if (IsTruncated) {
                     status.KeyMarker = Contents[Contents.length - 1].key;
                 }
@@ -630,7 +652,9 @@ function listBucketIter(ctx, bucket, cb) {
                     });
                 }
                 if (digestsStream && digestsStream.writableNeedDrain) {
-                    return waitForEvent(ctx, digestsStream, 'drain', drainErr => cb(drainErr, IsTruncated));
+                    // 'close' instead of 'drain' if the digests output failed
+                    return waitForEvent(ctx, digestsStream, ['drain', 'close'],
+                        drainErr => cb(drainErr || ctx.digestsError, IsTruncated));
                 }
                 return cb(null, IsTruncated);
             },
@@ -650,7 +674,7 @@ function listBucket(ctx, bucket, cb) {
                 {
                     times: 100,
                     interval: 5000,
-                    errorFilter: err => !(err instanceof AbortedError),
+                    errorFilter: err => !(err instanceof AbortedError) && err !== ctx.digestsError,
                 },
                 _done => listBucketIter(ctx, bucket, _done),
                 done,
@@ -806,11 +830,14 @@ function main(ctx, cb) {
                 if (!ctx.digestsStream) {
                     return done();
                 }
+                if (ctx.digestsError) {
+                    return done(ctx.digestsError);
+                }
                 ctx.digestsStream.end();
-                return waitForEvent(ctx, ctx.levelStream, 'finish', done);
+                return waitForEvent(ctx, ctx.levelStream, 'close', err => done(err || ctx.digestsError));
             },
         ],
-        err => {
+        err => destroyDigestsStreams(ctx, () => {
             releaseResources(ctx);
 
             // the last status of an aborted scan is logged by stop()
@@ -826,8 +853,27 @@ function main(ctx, cb) {
             }
             logProgress(ctx, 'completed scan');
             return cb(null, getExitCode(ctx.status));
-        },
+        }),
     );
+}
+
+/**
+ * Destroy the listing digests streams if still open, which happens
+ * after a failed or aborted scan, closing the digests database
+ *
+ * @param {object} ctx - scan context
+ * @param {function} cb - callback() called once the digests database
+ * is closed
+ * @return {undefined}
+ */
+function destroyDigestsStreams(ctx, cb) {
+    if (!ctx.levelStream || ctx.levelStream.closed) {
+        return process.nextTick(cb);
+    }
+    ctx.levelStream.once('close', () => cb());
+    ctx.digestsStream.destroy();
+    ctx.levelStream.destroy();
+    return undefined;
 }
 
 /**
@@ -852,9 +898,6 @@ function releaseResources(ctx) {
  * @return {undefined}
  */
 function stop(ctx) {
-    if (ctx.digestsStream) {
-        ctx.digestsStream.destroy();
-    }
     ctx.log.info('stopping execution');
     logProgress(ctx, 'last status');
     releaseResources(ctx);

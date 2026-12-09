@@ -243,9 +243,13 @@ function scanDb(dbPath, cb) {
         if (err) {
             return cb(err);
         }
-        return streamDbDiff(db, dbPath, streamErr => db.close().then(
-            () => cb(streamErr),
-            closeErr => cb(streamErr || closeErr),
+        // close the database once scanned, to release its file descriptors
+        return streamDbDiff(db, dbPath, scanErr => db.close().then(
+            () => cb(scanErr),
+            closeErr => {
+                log.error('unable to close database', { dbPath, error: closeErr.message });
+                cb(scanErr || closeErr);
+            },
         ));
     });
 }

@@ -255,14 +255,29 @@ function compareDbs(dbPair, cb) {
         'starting comparison of pair of databases',
         { db1: dbPair[0], db2: dbPair[1] },
     );
-    async.map(dbPair, openDb, (err, dbs) => {
-        if (err) {
-            return cb(err);
+    const dbs = [];
+    // close the opened databases once compared (or if the other one failed to
+    // open), to release their file descriptors
+    const closeDbsAndCallback = err => async.each(
+        dbs,
+        (db, done) => db.close().then(() => done(), closeErr => {
+            log.error('unable to close database', { dbPath: db.location, error: closeErr.message });
+            done(closeErr);
+        }),
+        closeErr => cb(err || closeErr),
+    );
+    // open sequentially, so that no database is still being opened when
+    // closeDbsAndCallback() runs after an open error
+    async.eachSeries(dbPair, (dbPath, done) => openDb(dbPath, (err, db) => {
+        if (!err) {
+            dbs.push(db);
         }
-        return streamDbsDiff(dbs, dbPair, streamErr => Promise.all(dbs.map(db => db.close())).then(
-            () => cb(streamErr),
-            closeErr => cb(streamErr || closeErr),
-        ));
+        done(err);
+    }), err => {
+        if (err) {
+            return closeDbsAndCallback(err);
+        }
+        return streamDbsDiff(dbs, dbPair, closeDbsAndCallback);
     });
 }
 
