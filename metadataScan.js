@@ -18,7 +18,7 @@ const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = requir
 const getJSON = require('./MetadataScan/getJSON');
 const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
 const ObjectLister = require('./MetadataScan/ObjectLister');
-const { getMasterInfo, findObjectIssues } = require('./MetadataScan/objectState');
+const { getMasterInfo, updateHasMasterVersion, findObjectIssues } = require('./MetadataScan/objectState');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
 const BlockDigestsStorage = require('./CompareRaftMembers/BlockDigestsStorage');
 const AbortedError = require('./utils/AbortedError');
@@ -101,6 +101,12 @@ const SCAN_ISSUES = [
         description: 'objects with versioned keys but no master key',
     },
     {
+        counter: 'objectsWithMasterWithoutVersion',
+        logField: 'haveMasterWithoutVersion',
+        exitCode: 113,
+        description: 'objects with a master key but no versioned key of its version',
+    },
+    {
         counter: 'objectsWithDupVersionIds',
         logField: 'haveDupVersionIds',
         exitCode: 107,
@@ -145,9 +151,11 @@ that:
 5. object metadata does not only hold an "infinite" version ID and
    "isNull", e.g. {"versionId":"99999999999999999999RG001  ","isNull":true}
 6. objects with versioned keys have a master key
+7. master keys of versions that are not null versions have a versioned
+   key of their version ID
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6).
+(1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
 
 With --check-missing-sproxyd-keys, it also verifies that all sproxyd
 keys referenced by objects exist on the RING, which can help to
@@ -1020,7 +1028,8 @@ function listBucketIter(ctx, bucket, cb) {
             if (ctx.digestsError) {
                 return cb(ctx.digestsError);
             }
-            for (const { object, isLast } of chunks) {
+            for (const { object, versions, isLast } of chunks) {
+                updateHasMasterVersion(object, versions);
                 if (isLast) {
                     // versioned keys are only listed in v0 format
                     if (vFormat === BucketVersioningKeyFormat.v0) {

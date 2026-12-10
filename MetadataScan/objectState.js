@@ -7,6 +7,8 @@ const getObjectURL = require('./getObjectURL');
  *
  * - masterInfo {object} [optional]: see getMasterInfo(), unset if there
  *   is no master key or if its metadata is invalid
+ * - hasMasterVersion {boolean} [optional]: true if the version of the
+ *   master key has a versioned key, see updateHasMasterVersion()
  */
 
 /**
@@ -25,7 +27,41 @@ function getMasterInfo(md) {
 }
 
 /**
+ * Update whether the version of a master key has a versioned key
+ *
+ * @param {object} state - object state, updated
+ * @param {object[]} versions - entries of versioned keys of the object
+ * @return {undefined}
+ */
+function updateHasMasterVersion(state, versions) {
+    const { masterInfo, hasMasterVersion } = state;
+    if (masterInfo && !hasMasterVersion) {
+        // eslint-disable-next-line no-param-reassign
+        state.hasMasterVersion = versions.some(({ versionId }) => versionId === masterInfo.versionId);
+    }
+}
+
+/**
+ * Tell whether an object has a master key that should have a versioned
+ * key, but none is known
+ *
+ * @param {object} state - object state
+ * @return {boolean} - true if the versioned key is missing
+ */
+function isMasterVersionMissing({ masterInfo, hasMasterVersion }) {
+    return (
+        Boolean(masterInfo) &&
+        !masterInfo.isPHD &&
+        masterInfo.versionId !== undefined &&
+        !masterInfo.isNull &&
+        !hasMasterVersion
+    );
+}
+
+/**
  * Find the inconsistencies between the keys of an object
+ *
+ * PHDs and master keys with invalid metadata are not checked.
  *
  * @param {string} bucket - bucket name
  * @param {object} state - object state, see above
@@ -44,10 +80,18 @@ function findObjectIssues(bucket, state) {
             data: { objectUrl, versionedKeyUrl: getObjectURL(bucket, objectKey, firstVersionId) },
         });
     }
+    if (isMasterVersionMissing(state)) {
+        issues.push({
+            counter: 'objectsWithMasterWithoutVersion',
+            message: 'object master key without versioned key found',
+            data: { objectUrl, versionId: state.masterInfo.versionId },
+        });
+    }
     return issues;
 }
 
 module.exports = {
     getMasterInfo,
+    updateHasMasterVersion,
     findObjectIssues,
 };
