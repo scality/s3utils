@@ -841,21 +841,24 @@ describe('metadataScan', () => {
             });
         });
 
-        it('should give the same results when listing one key at a time', async () => {
+        // with a limit of 1, each master key is listed alone; with a
+        // limit of 2, master keys ending a listing page are listed
+        // again in the next page, and must only be processed once
+        it.each([1, 2])('should give the same results when listing %i key(s) at a time', async listingLimit => {
             const [key1, key2, key3, key4] = newSproxydKeys(4);
             const bucket = await setupBucket({
                 'object1': objectMD([key1]),
                 'object2': objectMD([key2]),
                 // duplicate key of object1, found in a later listing page
                 'object3': objectMD([key3, key1]),
-                // the versioned key matching the master key is listed
-                // in the next page, and must still be skipped
+                // the versioned key matching the master key may be
+                // listed in the next page, and must still be skipped
                 'versioned': objectMD([key4], { versionId: 'v1' }),
                 'versioned\0v1': objectMD([key4], { versionId: 'v1' }),
             });
 
             const defaultScan = await runScan(['--buckets', bucket]);
-            const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', '1']);
+            const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', `${listingLimit}`]);
 
             expect(pagedScan.exitCode).toBe(102);
             expect(pagedScan.status).toMatchObject({
