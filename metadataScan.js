@@ -2,6 +2,7 @@
 // the scan context "ctx" is designed to be updated by scan functions
 /* eslint no-param-reassign: ["warn", { "props": true, "ignorePropertyModificationsFor": ["ctx"] }] */
 const http = require('http');
+const os = require('os');
 const { http: httpArsn } = require('httpagent');
 const async = require('async');
 const { URL } = require('url');
@@ -77,11 +78,16 @@ class UsageError extends Error {}
  * Error caused by the scan being aborted through its abort signal
  *
  * It is not retried, so that it propagates through the scan
- * functions and stops further processing.
+ * functions and stops further processing. It can also be given as
+ * the abort reason, to have its message logged when the scan stops.
  */
 class AbortedError extends Error {
-    constructor() {
-        super('scan aborted');
+    /**
+     * @param {string} [message] - reason for the abort, e.g.
+     * "interrupted by signal SIGTERM"
+     */
+    constructor(message = 'scan aborted') {
+        super(message);
     }
 }
 
@@ -898,7 +904,10 @@ function releaseResources(ctx) {
  * @return {undefined}
  */
 function stop(ctx) {
-    ctx.log.info('stopping execution');
+    const { reason } = ctx.signal;
+    ctx.log.info('stopping execution', {
+        reason: reason instanceof AbortedError ? reason.message : undefined,
+    });
     logProgress(ctx, 'last status');
     releaseResources(ctx);
 }
@@ -987,8 +996,10 @@ if (require.main === module) {
         process.on(signal, () => {
             // abort listeners run synchronously, so the last status
             // is logged before exiting
-            abortController.abort();
-            process.exit(0);
+            abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
+            // shell convention, to tell an interrupted scan from a
+            // completed one (0 or 101-105) and from a failed one (1)
+            process.exit(128 + os.constants.signals[signal]);
         });
     }
     metadataScan({
