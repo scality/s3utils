@@ -18,6 +18,7 @@ const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = requir
 const getJSON = require('./MetadataScan/getJSON');
 const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
 const ObjectLister = require('./MetadataScan/ObjectLister');
+const { getMasterInfo, findObjectIssues } = require('./MetadataScan/objectState');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
 const BlockDigestsStorage = require('./CompareRaftMembers/BlockDigestsStorage');
 const AbortedError = require('./utils/AbortedError');
@@ -94,6 +95,12 @@ const SCAN_ISSUES = [
         description: 'objects with broken metadata (missing or invalid content-length, or invalid location array)',
     },
     {
+        counter: 'objectsWithVersionWithoutMaster',
+        logField: 'haveVersionWithoutMaster',
+        exitCode: 112,
+        description: 'objects with versioned keys but no master key',
+    },
+    {
         counter: 'objectsWithDupVersionIds',
         logField: 'haveDupVersionIds',
         exitCode: 107,
@@ -137,9 +144,10 @@ that:
    added by a manual edit of the metadata
 5. object metadata does not only hold an "infinite" version ID and
    "isNull", e.g. {"versionId":"99999999999999999999RG001  ","isNull":true}
+6. objects with versioned keys have a master key
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2), S3C-11340 (3) or S3C-9356 (5).
+(1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6).
 
 With --check-missing-sproxyd-keys, it also verifies that all sproxyd
 keys referenced by objects exist on the RING, which can help to
@@ -805,6 +813,23 @@ function fetchAndCheckObject(ctx, bucket, entry, cb) {
 }
 
 /**
+ * Check the consistency between the keys of an object, once all its
+ * entries are processed, reporting the issues found
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} state - object state, see objectState.js
+ * @return {undefined}
+ */
+function checkObjectKeys(ctx, bucket, state) {
+    const { log, status } = ctx;
+    for (const { counter, message, data } of findObjectIssues(bucket, state)) {
+        log.error(message, data);
+        status[counter] += 1;
+    }
+}
+
+/**
  * Get the range of keys to list to resume a scan
  *
  * @param {string} keyMarker - key of the last object scanned with all
@@ -910,8 +935,8 @@ function checkListedVersion(ctx, bucket, entry, md, digestKey, cb) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {object} object - object of the key, see ObjectLister:
- * "masterInfo" is set to { versionId }, for processVersionedKey()
+ * @param {object} object - listed object, see objectState.js, updated
+ * with the attributes of its master key
  * @param {function} cb - see checkListedVersion()
  * @return {undefined}
  */
@@ -929,7 +954,7 @@ function processMasterKey(ctx, bucket, object, cb) {
     // set before any asynchronous call, as versioned keys are compared
     // with it
     // eslint-disable-next-line no-param-reassign
-    object.masterInfo = { versionId: md.versionId };
+    object.masterInfo = getMasterInfo(md);
     return checkListedVersion(ctx, bucket, master, md, formatKey(objectKey, md.versionId || undefined), cb);
 }
 
@@ -939,8 +964,8 @@ function processMasterKey(ctx, bucket, object, cb) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {object} object - object of the key, with its master key already
- * processed
+ * @param {object} object - object of the key, see objectState.js, with
+ * its master key already processed
  * @param {object} entry - listing entry, see BucketReader.listEntries()
  * @param {function} cb - see checkListedVersion()
  * @return {undefined}
@@ -965,7 +990,7 @@ function processVersionedKey(ctx, bucket, object, entry, cb) {
 
 function listBucketIter(ctx, bucket, cb) {
     const { config, status, digestsStream } = ctx;
-    const { lister } = ctx.bucketState;
+    const { lister, vFormat } = ctx.bucketState;
     lister.next((err, page) => {
         if (err) {
             return cb(err);
@@ -996,8 +1021,14 @@ function listBucketIter(ctx, bucket, cb) {
                 return cb(ctx.digestsError);
             }
             for (const { object, isLast } of chunks) {
-                if (isLast && isTruncated) {
-                    status.KeyMarker = object.objectKey;
+                if (isLast) {
+                    // versioned keys are only listed in v0 format
+                    if (vFormat === BucketVersioningKeyFormat.v0) {
+                        checkObjectKeys(ctx, bucket, object);
+                    }
+                    if (isTruncated) {
+                        status.KeyMarker = object.objectKey;
+                    }
                 }
             }
             if (digestsStream) {
