@@ -110,11 +110,19 @@ describe('metadataScan', () => {
 
     /**
      * Create a bucket with objects, deleted after the test
+     *
+     * @param {object} objects - see createBucketWithObjects()
+     * @param {object} [options] - see createBucket(): without a
+     * "vFormat" option, the format is the default one of the
+     * environment. Note that in v0 format, getting a PHD master key
+     * returns 404, and makes repd repair it, deleting it if there is
+     * no version left.
+     * @return {Promise<string>} - bucket name
      */
-    async function setupBucket(objects) {
+    async function setupBucket(objects, options) {
         const bucket = uniqueBucketName('metadatascan');
         createdBuckets.push(bucket);
-        await createBucketWithObjects(bucket, objects);
+        await createBucketWithObjects(bucket, objects, options);
         return bucket;
     }
 
@@ -480,6 +488,27 @@ describe('metadataScan', () => {
                 errors: 0,
                 url: 's3://',
             });
+        });
+
+        it('should warn about buckets not in the v0 versioning key format', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            const v0Bucket = await setupBucket({ obj: objectMD([key1]) }, { vFormat: 'v0' });
+            const v1Bucket = await setupBucket({ obj: objectMD([key2]) }, { vFormat: 'v1' });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', `${v0Bucket},${v1Bucket}`]);
+
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({
+                objectsScanned: 2,
+                objectsErrors: 0,
+            });
+            expect(logs.filter(entry => entry.level === 'warn')).toEqual([
+                {
+                    level: 'warn',
+                    message: 'bucket not in v0 versioning key format: noncurrent versions are not scanned',
+                    data: { bucket: v1Bucket, vFormat: 'v1' },
+                },
+            ]);
         });
 
         it('should detect sproxyd keys shared by multiple objects', async () => {
