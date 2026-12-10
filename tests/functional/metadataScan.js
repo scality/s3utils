@@ -484,6 +484,7 @@ describe('metadataScan', () => {
                 haveInfiniteVersionIdStub: 0,
                 haveBrokenMetadata: 0,
                 haveVersionWithoutMaster: 0,
+                haveMasterWithoutVersion: 0,
                 haveDupVersionIds: 0,
                 haveTrailingWhitespace: 0,
                 errors: 0,
@@ -866,6 +867,51 @@ describe('metadataScan', () => {
                 objectsScanned: 1,
                 objectsWithVersionWithoutMaster: 0,
             });
+        });
+
+        it('should detect master keys without versioned key of their version', async () => {
+            const keys = newSproxydKeys(7);
+            const objects = {
+                // only an older versioned key: more recent versions have
+                // smaller version IDs
+                'deleted': objectMD([keys[0]], { versionId: 'v1' }),
+                'deleted\0v2': objectMD([keys[1]], { versionId: 'v2' }),
+                // no versioned key
+                'lonely': objectMD([keys[2]], { versionId: 'v1' }),
+                // not to be reported: no version ID, null version or PHD
+                'non-versioned': objectMD([keys[3]]),
+                'null': objectMD([keys[4]], { versionId: 'v1', isNull: true }),
+                'phd': { isPHD: true, versionId: 'v1' },
+                'versioned': objectMD([keys[5]], { versionId: 'v1' }),
+                'versioned\0v1': objectMD([keys[5]], { versionId: 'v1' }),
+                // no versioned key, ending the bucket
+                'zz-last': objectMD([keys[6]], { versionId: 'v1' }),
+            };
+            const bucket = await setupBucket(objects, { vFormat: 'v0' });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(113);
+            expect(status).toMatchObject({
+                objectsWithVersionWithoutMaster: 0,
+                objectsWithMasterWithoutVersion: 3,
+            });
+            expect(findLogs(logs, 'object master key without versioned key found').map(entry => entry.data)).toEqual([
+                { objectUrl: `s3://${bucket}/deleted`, versionId: 'v1' },
+                { objectUrl: `s3://${bucket}/lonely`, versionId: 'v1' },
+                { objectUrl: `s3://${bucket}/zz-last`, versionId: 'v1' },
+            ]);
+
+            // master keys ending a listing page wait for the next one
+            for (const listingLimit of ['1', '2']) {
+                const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', listingLimit]);
+                expect(pagedScan.status).toEqual(status);
+            }
+
+            // only checked in v0 buckets
+            const v1Bucket = await setupBucket(objects, { vFormat: 'v1' });
+            const v1Scan = await runScan(['--buckets', v1Bucket]);
+            expect(v1Scan.status.objectsWithMasterWithoutVersion).toBe(0);
         });
 
         it('should only scan MPU objects with --mpu-only', async () => {

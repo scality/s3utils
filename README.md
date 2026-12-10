@@ -444,9 +444,11 @@ that:
 5. object metadata does not only hold an "infinite" version ID and
    "isNull", e.g. `{"versionId":"99999999999999999999RG001  ","isNull":true}`
 6. objects with versioned keys have a master key
+7. master keys of versions that are not null versions have a versioned
+   key of their version ID
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6).
+(1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
 
 With `--check-missing-sproxyd-keys` (or `CHECK_MISSING_SPROXYD_KEYS=1`),
 it also verifies that all sproxyd keys referenced by objects exist on
@@ -556,6 +558,8 @@ log line gives all the counters.
       found objects with broken metadata (missing or invalid content-length, or invalid location array)
   112
       found objects with versioned keys but no master key
+  113
+      found objects with a master key but no versioned key of its version
   107
       found objects with a duplicate "versionId" metadata field
   110
@@ -661,6 +665,10 @@ Logged fields:
 
 * **haveVersionWithoutMaster**: number of objects found with versioned
   keys but no master key
+
+* **haveMasterWithoutVersion**: number of objects found with a master
+  key of a version that is not a null version, but no versioned key
+  of its version ID
 
 * **haveDupVersionIds**: number of objects found with a duplicate
   "versionId" field in their master metadata
@@ -1008,6 +1016,21 @@ Logged fields:
 
 - **versionedKeyUrl**: URL of its first listed versioned key:
   `s3://bucket/object%00UrlEncodedVersionId`
+
+```
+object master key without versioned key found
+```
+
+This message is reported when the master key of a version that is not
+a null version (no `isNull` attribute), and not a PHD, has a version ID
+that no versioned key of the object has. The object is otherwise
+scanned normally.
+
+Logged fields:
+
+* **objectUrl**: URL of the master key: `s3://bucket/object`
+
+* **versionId**: version ID of the master key
 
 # Compare follower's databases against leader view
 
