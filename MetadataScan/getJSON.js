@@ -6,8 +6,9 @@ const httpRequest = require('./httpRequest');
  * @param {object} requestOptions - request options, see httpRequest()
  * @param {string} url - request URL
  * @param {function} cb - callback(err, resp): err is set if the
- * request failed, did not return 200 (then err.statusCode is the
- * returned status) or returned invalid JSON; resp is the parsed body
+ * request failed, did not return 200 (then err.statusCode and
+ * err.statusMessage are the returned status code and message) or
+ * returned invalid JSON; resp is the parsed body
  * @return {undefined}
  */
 function getJSON(requestOptions, url, cb) {
@@ -18,6 +19,7 @@ function getJSON(requestOptions, url, cb) {
         if (res.statusCode !== 200) {
             const statusErr = new Error(`GET ${url} returned status ${res.statusCode}`);
             statusErr.statusCode = res.statusCode;
+            statusErr.statusMessage = res.statusMessage;
             return cb(statusErr);
         }
         let resp;

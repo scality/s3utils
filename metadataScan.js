@@ -17,6 +17,7 @@ const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = requir
 const AbortedError = require('./MetadataScan/AbortedError');
 const httpRequest = require('./MetadataScan/httpRequest');
 const getJSON = require('./MetadataScan/getJSON');
+const getBucketVFormat = require('./MetadataScan/getBucketVFormat');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
 const BlockDigestsStorage = require('./CompareRaftMembers/BlockDigestsStorage');
 const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
@@ -28,6 +29,12 @@ const { isHelpRequested } = require('./utils/parseOptions');
 // window of versions that is not too small to be confident we can
 // catch all cases.
 const DUPLICATE_KEYS_WINDOW_SIZE = 10000;
+
+// retries of the requests getting the keys of a bucket, see async.retry()
+const RETRY_OPTIONS = {
+    times: 100,
+    interval: 5000,
+};
 
 /**
  * Kinds of issues a scan can find, in order of precedence: when
@@ -145,6 +152,12 @@ results as seen by the leader, for the purpose of finding
 discrepancies between raft members, that can be caused by bugs like
 S3C-5739.
 
+The versioning key format of each scanned bucket is fetched from the
+admin API of the leader of its raft session, at the address reported
+by bucketd. Like the listing, it is retried on errors, and the scan
+fails if all attempts fail. Buckets not in the v0 format are listed
+without their noncurrent versions, which are then not scanned.
+
 Usage:
     node metadataScan.js [OPTIONS]
 
@@ -229,9 +242,8 @@ function createScanContext(config, log, stdin, signal) {
         status: createScanStatus(config),
         remainingBuckets: config.buckets || [],
         sproxydAlias: undefined,
-        // used to skip versions that have already been processed as master key
-        lastMasterKey: undefined,
-        lastMasterVersionId: undefined,
+        // state of the bucket in progress, see createBucketState()
+        bucketState: undefined,
         // helper to detect duplicate sproxyd keys
         findDuplicateSproxydKeys: undefined,
         // digests stream, to create block digests from a stream of key/value pairs
@@ -251,6 +263,22 @@ function createScanContext(config, log, stdin, signal) {
         });
     }
     return ctx;
+}
+
+/**
+ * Create the state of a bucket scan, reset at the start of each bucket
+ *
+ * @return {object} - bucket state, stored in ctx.bucketState
+ */
+function createBucketState() {
+    return {
+        // versioning key format of the bucket, unset if the bucket
+        // does not exist, see fetchBucketVFormat()
+        vFormat: undefined,
+        // used to skip versions that have already been processed as master key
+        lastMasterKey: undefined,
+        lastMasterVersionId: undefined,
+    };
 }
 
 /**
@@ -823,14 +851,15 @@ function listBucketIter(ctx, bucket, cb) {
                         // the fetched metadata
                         keepFirstVersionId(item.value, md);
                     }
-                    ctx.lastMasterKey = item.key;
-                    ctx.lastMasterVersionId = md.versionId;
+                    ctx.bucketState.lastMasterKey = item.key;
+                    ctx.bucketState.lastMasterVersionId = md.versionId;
                     if (md.versionId) {
                         digestKey = `${item.key}\0${md.versionId}`;
                     }
                 } else {
                     const masterKey = item.key.slice(0, vidSepPos);
-                    if (masterKey === ctx.lastMasterKey && md.versionId === ctx.lastMasterVersionId) {
+                    const { lastMasterKey, lastMasterVersionId } = ctx.bucketState;
+                    if (masterKey === lastMasterKey && md.versionId === lastMasterVersionId) {
                         // we have already processed this versioned key as
                         // the master key, so skip it
                         ctx.findDuplicateSproxydKeys.skipVersion();
@@ -908,18 +937,66 @@ function listBucketIter(ctx, bucket, cb) {
     });
 }
 
+/**
+ * Fetch the versioning key format of a bucket into ctx.bucketState,
+ * retrying on errors, and warning about buckets not in the v0 format,
+ * whose noncurrent versions are not listed
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {function} cb - callback(err): err is an AbortedError, a 404
+ * error (not retried), or the last error if all attempts failed. If
+ * the bucket does not exist, ctx.bucketState.vFormat is left unset, as
+ * the listing reports it.
+ * @return {undefined}
+ */
+function fetchBucketVFormat(ctx, bucket, cb) {
+    const { BucketVersioningKeyFormat } = versioning.VersioningConstants;
+    return async.retry(
+        {
+            ...RETRY_OPTIONS,
+            // a 404 does not change on retry: either the bucket does
+            // not exist, or the leader does not serve the route
+            errorFilter: err => !(err instanceof AbortedError) && err.statusCode !== 404,
+        },
+        done => getBucketVFormat(ctx.requestOptions, ctx.config.bucketdHostport, bucket, done),
+        (err, vFormat) => {
+            if (err && err.bucketNotFound) {
+                return cb();
+            }
+            if (err) {
+                return cb(err);
+            }
+            ctx.bucketState.vFormat = vFormat;
+            if (vFormat !== BucketVersioningKeyFormat.v0) {
+                ctx.log.warn('bucket not in v0 versioning key format: noncurrent versions are not scanned', {
+                    bucket,
+                    vFormat,
+                });
+            }
+            return cb();
+        },
+    );
+}
+
 function listBucket(ctx, bucket, cb) {
     ctx.status.bucketInProgress = bucket;
 
+    ctx.bucketState = createBucketState();
     ctx.findDuplicateSproxydKeys = new FindDuplicateSproxydKeys(DUPLICATE_KEYS_WINDOW_SIZE);
 
     logProgress(ctx, 'start scanning bucket');
+    async.series([done => fetchBucketVFormat(ctx, bucket, done), done => listBucketKeys(ctx, bucket, done)], err =>
+        cb(err),
+    );
+}
+
+function listBucketKeys(ctx, bucket, cb) {
     async.doWhilst(
         done =>
             async.retry(
                 {
-                    times: 100,
-                    interval: 5000,
+                    ...RETRY_OPTIONS,
                     errorFilter: err => !(err instanceof AbortedError) && err !== ctx.digestsError,
                 },
                 _done => listBucketIter(ctx, bucket, _done),
