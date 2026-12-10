@@ -97,6 +97,12 @@ const SCAN_ISSUES = [
         description: 'objects with broken metadata (missing or invalid content-length, or invalid location array)',
     },
     {
+        counter: 'objectsWithVersionWithoutMaster',
+        logField: 'haveVersionWithoutMaster',
+        exitCode: 112,
+        description: 'objects with versioned keys but no master key',
+    },
+    {
         counter: 'objectsWithDupVersionIds',
         logField: 'haveDupVersionIds',
         exitCode: 107,
@@ -139,9 +145,10 @@ that:
    added by a manual edit of the metadata
 5. object metadata does not only hold an "infinite" version ID and
    "isNull", e.g. {"versionId":"99999999999999999999RG001  ","isNull":true}
+6. objects with versioned keys have a master key
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2), S3C-11340 (3) or S3C-9356 (5).
+(1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6).
 
 With --check-missing-sproxyd-keys, it also verifies that all sproxyd
 keys referenced by objects exist on the RING, which can help to
@@ -268,13 +275,18 @@ function createScanContext(config, log, stdin, signal) {
 /**
  * Create the state of a bucket scan, reset at the start of each bucket
  *
+ * @param {string} [keyMarker] - key the bucket listing resumes from
  * @return {object} - bucket state, stored in ctx.bucketState
  */
-function createBucketState() {
+function createBucketState(keyMarker) {
     return {
         // versioning key format of the bucket, unset if the bucket
         // does not exist, see fetchBucketVFormat()
         vFormat: undefined,
+        // object key of the last listed master or versioned key, see
+        // checkMasterListedFirst(). When resuming from a key, the keys
+        // listed next may be versioned keys of the same object.
+        lastObjectKey: keyMarker ? getObjectKey(keyMarker) : undefined,
         // used to skip versions that have already been processed as master key
         lastMasterKey: undefined,
         lastMasterVersionId: undefined,
@@ -741,6 +753,34 @@ function getDataCheck(ctx, objectUrl, md) {
 }
 
 /**
+ * Report a versioned key listed before any master key of its object,
+ * as the master key of an object is listed first
+ *
+ * Called on each listed key, before parsing its metadata, so that
+ * keys with broken metadata are accounted for. Reported once per
+ * object, from its first listed versioned key.
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {string} key - master or versioned key
+ * @return {undefined}
+ */
+function checkMasterListedFirst(ctx, bucket, key) {
+    const objectKey = getObjectKey(key);
+    if (objectKey === ctx.bucketState.lastObjectKey) {
+        return;
+    }
+    ctx.bucketState.lastObjectKey = objectKey;
+    if (objectKey !== key) {
+        ctx.log.error('object versioned key without master key found', {
+            objectUrl: getObjectURL(bucket, objectKey),
+            versionedKeyUrl: getObjectURL(bucket, key),
+        });
+        ctx.status.objectsWithVersionWithoutMaster += 1;
+    }
+}
+
+/**
  * Tell whether the location of an object version may have been
  * trimmed from its listing entry, as bucketd does for big metadata,
  * e.g. of MPUs with many parts
@@ -831,6 +871,7 @@ function listBucketIter(ctx, bucket, cb) {
                 if (item.key.startsWith(versioning.VersioningConstants.DbPrefixes.Replay)) {
                     return itemDone();
                 }
+                checkMasterListedFirst(ctx, bucket, item.key);
                 const vidSepPos = item.key.lastIndexOf('\0');
                 const objectUrl = getObjectURL(bucket, item.key);
                 let digestKey = item.key;
@@ -986,10 +1027,21 @@ function fetchBucketVFormat(ctx, bucket, cb) {
     );
 }
 
+/**
+ * Get the object key of a master or versioned key
+ *
+ * @param {string} key - master or versioned key
+ * @return {string} - object key
+ */
+function getObjectKey(key) {
+    const vidSepPos = key.lastIndexOf('\0');
+    return vidSepPos === -1 ? key : key.slice(0, vidSepPos);
+}
+
 function listBucket(ctx, bucket, cb) {
     ctx.status.bucketInProgress = bucket;
 
-    ctx.bucketState = createBucketState();
+    ctx.bucketState = createBucketState(ctx.status.KeyMarker);
     ctx.findDuplicateSproxydKeys = new FindDuplicateSproxydKeys(DUPLICATE_KEYS_WINDOW_SIZE);
 
     logProgress(ctx, 'start scanning bucket');
@@ -1306,7 +1358,7 @@ if (require.main === module) {
             // is logged before exiting
             abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
             // shell convention, to tell an interrupted scan from a
-            // completed one (0 or 101-111) and from a failed one (1)
+            // completed one (0 or 101-112) and from a failed one (1)
             process.exit(128 + os.constants.signals[signal]);
         });
     }

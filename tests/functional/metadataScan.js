@@ -483,6 +483,7 @@ describe('metadataScan', () => {
                 haveEmptyMetadata: 0,
                 haveInfiniteVersionIdStub: 0,
                 haveBrokenMetadata: 0,
+                haveVersionWithoutMaster: 0,
                 haveDupVersionIds: 0,
                 haveTrailingWhitespace: 0,
                 errors: 0,
@@ -594,7 +595,8 @@ describe('metadataScan', () => {
                 'invalid': `${JSON.stringify(objectMD([key2]))}}`,
                 'not-object': JSON.stringify([objectMD([key2])]),
                 // the versioned key of a master key with truncated
-                // metadata is scanned on its own
+                // metadata is scanned on its own, and not reported
+                // as without master key
                 'versioned': JSON.stringify(objectMD([key3], { versionId: 'v1' })).slice(0, -10),
                 'versioned\0v1': objectMD([key3], { versionId: 'v1' }),
                 // shares a key with the object with malformed metadata,
@@ -612,6 +614,7 @@ describe('metadataScan', () => {
                 objectsWithTruncatedMetadata: 2,
                 objectsWithMalformedMetadata: 2,
                 objectsWithDupKeys: 0,
+                objectsWithVersionWithoutMaster: 0,
                 objectsErrors: 0,
             });
             const truncatedLogs = findLogs(logs, 'object with truncated metadata found');
@@ -823,6 +826,46 @@ describe('metadataScan', () => {
             expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD '))).toEqual([
                 `HEAD /${fakeSproxyd.alias}/${key4}`,
             ]);
+        });
+
+        it('should detect objects with versioned keys but no master key', async () => {
+            const [key1, key2, key3] = newSproxydKeys(3);
+            const bucket = await setupBucket(
+                {
+                    'orphan\0v1': objectMD([key1], { versionId: 'v1' }),
+                    'orphan\0v2': objectMD([key2], { versionId: 'v2' }),
+                    'versioned': objectMD([key3], { versionId: 'v1' }),
+                    'versioned\0v1': objectMD([key3], { versionId: 'v1' }),
+                },
+                { vFormat: 'v0' },
+            );
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(112);
+            expect(status).toMatchObject({
+                // both versions of "orphan" and "versioned"
+                objectsScanned: 3,
+                objectsWithVersionWithoutMaster: 1,
+            });
+            expect(findLogs(logs, 'object versioned key without master key found').map(entry => entry.data)).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/orphan`,
+                    versionedKeyUrl: `s3://${bucket}/orphan%00v1`,
+                },
+            ]);
+
+            // a versioned key not listed first is reported across listings
+            const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', '1']);
+            expect(pagedScan.status).toEqual(status);
+
+            // resuming from a master key, its versioned keys are listed first
+            const resumedScan = await runScan(['--buckets', bucket, '--from-url', `s3://${bucket}/versioned`]);
+            expect(resumedScan.exitCode).toBe(0);
+            expect(resumedScan.status).toMatchObject({
+                objectsScanned: 1,
+                objectsWithVersionWithoutMaster: 0,
+            });
         });
 
         it('should only scan MPU objects with --mpu-only', async () => {
