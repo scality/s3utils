@@ -816,9 +816,16 @@ function listBucketIter(ctx, bucket, cb) {
             return cb(err);
         }
         const { Contents, IsTruncated } = resp;
+        // A master key ending a truncated listing is left to the next
+        // listing, so that it is listed along with its first versioned
+        // keys, as consecutive listings may see different states of
+        // the bucket. Not when it is the only entry, for the scan to
+        // move forward.
+        const deferLastEntry = IsTruncated && Contents.length > 1 && !Contents[Contents.length - 1].key.includes('\0');
+        const entries = deferLastEntry ? Contents.slice(0, -1) : Contents;
 
         return async.mapLimit(
-            Contents,
+            entries,
             config.workers,
             (item, itemDone) => {
                 if (item.key.startsWith(versioning.VersioningConstants.DbPrefixes.Replay)) {
@@ -916,7 +923,7 @@ function listBucketIter(ctx, bucket, cb) {
                     return cb(ctx.digestsError);
                 }
                 if (IsTruncated) {
-                    status.KeyMarker = Contents[Contents.length - 1].key;
+                    status.KeyMarker = entries[entries.length - 1].key;
                 }
                 if (digestsStream) {
                     items.forEach(item => {
