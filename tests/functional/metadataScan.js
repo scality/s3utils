@@ -1,3 +1,4 @@
+const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -6,7 +7,7 @@ const { PassThrough, Readable } = require('stream');
 
 const { ClassicLevel } = require('classic-level');
 
-const { metadataScan, UsageError } = require('../../metadataScan');
+const { metadataScan, UsageError, AbortedError } = require('../../metadataScan');
 const {
     bucketdHostport,
     uniqueBucketName,
@@ -275,6 +276,33 @@ describe('metadataScan', () => {
             expect(stdin.listenerCount('data')).toBe(0);
             const lastStatus = expectStoppedCleanly(logs);
             expect(lastStatus.scanned).toBe(1);
+            // not interrupted by a process signal
+            expect(findLogs(logs, 'stopping execution')[0].data.reason).toBeUndefined();
+        });
+
+        it('should log the reason of an abort with an AbortedError', async () => {
+            const bucket = await setupBucket({
+                object: objectMD(newSproxydKeys(1)),
+            });
+            const stdin = new PassThrough();
+            stdin.write(`${JSON.stringify({ bucket, key: 'object' })}\n`);
+            const { logger, entries } = createCaptureLogger(entry => {
+                if (entry.message === 'progress update') {
+                    abortController.abort(new AbortedError('interrupted by signal SIGTERM'));
+                }
+            });
+
+            const promise = metadataScan({
+                argv: ['node', 'metadataScan.js', '--keys-from-stdin', '--log-progress-interval', '1'],
+                env: getScanEnv(),
+                logger,
+                signal: abortController.signal,
+                stdin,
+            });
+            await expect(promise).rejects.toThrow(AbortedError);
+
+            expectStoppedCleanly(entries);
+            expect(findLogs(entries, 'stopping execution')[0].data.reason).toBe('interrupted by signal SIGTERM');
         });
 
         it('should stop a bucket scan with sproxyd checks in flight', async () => {
@@ -340,6 +368,70 @@ describe('metadataScan', () => {
             expect(stdin.listenerCount('data')).toBe(0);
             const lastStatus = expectStoppedCleanly(logs);
             expect(lastStatus.scanned).toBe(0);
+        });
+    });
+
+    describe('command-line', () => {
+        let cliProcess;
+        afterEach(done => {
+            const p = cliProcess;
+            cliProcess = undefined;
+
+            if (p && p.exitCode === null && p.signalCode === null) {
+                p.once('exit', () => done());
+                p.kill('SIGKILL');
+            } else {
+                done();
+            }
+        });
+
+        it('should exit with 128 + signal number when interrupted by SIGTERM', async () => {
+            const bucket = await setupBucket({
+                object: objectMD(newSproxydKeys(1)),
+            });
+            const child = spawn(
+                process.execPath,
+                [path.join(__dirname, '../../metadataScan.js'), '--keys-from-stdin', '--log-progress-interval', '1'],
+                {
+                    env: { ...process.env, ...getScanEnv() },
+                    stdio: ['pipe', 'pipe', 'inherit'],
+                },
+            );
+            cliProcess = child;
+
+            // stdin is never ended, so that the scan keeps running
+            // until interrupted
+            child.stdin.write(`${JSON.stringify({ bucket, key: 'object' })}\n`);
+            const logs = [];
+            let buffered = '';
+            child.stdout.on('data', data => {
+                buffered += data.toString();
+                const lines = buffered.split('\n');
+                buffered = lines.pop();
+                for (const line of lines) {
+                    let entry;
+                    try {
+                        entry = JSON.parse(line);
+                    } catch {
+                        // ignore non-JSON lines
+                        continue;
+                    }
+                    logs.push(entry);
+                    if (entry.message === 'progress update') {
+                        child.kill('SIGTERM');
+                    }
+                }
+            });
+            const [code, signal] = await new Promise(resolve => {
+                child.on('exit', (exitCode, exitSignal) => resolve([exitCode, exitSignal]));
+            });
+
+            expect(signal).toBeNull();
+            expect(code).toBe(143);
+            const stoppingLogs = logs.filter(entry => entry.message === 'stopping execution');
+            expect(stoppingLogs).toHaveLength(1);
+            expect(stoppingLogs[0].reason).toBe('interrupted by signal SIGTERM');
+            expect(logs.filter(entry => entry.message === 'last status')).toHaveLength(1);
         });
     });
 
