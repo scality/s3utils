@@ -198,6 +198,21 @@ if (EXCLUDE_FROM_CSEQS) {
         .pipe(DIFF_OUTPUT_STREAM);
 }
 
+// end each scan pipeline with its own writer to the shared sink: a
+// pipeline ending at the sink itself would end it, or with { end: false },
+// leave listeners attached to it after each scan
+function diffStreamsSinkWriter() {
+    return new stream.Writable({
+        objectMode: true,
+        write(data, encoding, callback) {
+            if (diffStreamsSink.write(data)) {
+                return callback();
+            }
+            return diffStreamsSink.once('drain', () => callback());
+        },
+    });
+}
+
 // classic-level opens lazily: open explicitly so that a missing database fails the scan
 function openDb(dbPath, cb) {
     const db = new ClassicLevel(dbPath, { createIfMissing: false });
@@ -208,39 +223,44 @@ function openDb(dbPath, cb) {
 }
 
 function streamDbsDiff(dbs, dbPair, cb) {
-    const dbListStreams = dbs.map((db, i) => {
-        const dbPath = dbPair[i];
-        const dbRawStream = levelReadStream(db);
-        const dbListStream = new DBListStream({ dbName: path.basename(dbPath) });
-        dbRawStream.pipe(dbListStream);
-        return dbListStream;
+    const dbListStreams = dbPair.map(dbPath => new DBListStream({ dbName: path.basename(dbPath) }));
+    dbListStreams[0].on('data', () => {
+        status.keysScanned += 1;
     });
-    dbListStreams[0]
-        .on('data', () => {
-            status.keysScanned += 1;
-        });
-
     const diffStream = new KeyValueStreamDiff(dbListStreams[0], dbListStreams[1]);
-    diffStream
-        .on('data', data => {
-            if (!diffStreamsSink.write(data)) {
-                diffStream.pause();
-                diffStreamsSink.once('drain', () => {
-                    diffStream.resume();
-                });
+
+    // on error, destroy all pipelines, and wait for pipeline() to close their
+    // streams, so that the caller does not close a database still being read
+    let firstErr = null;
+    const runPipeline = (streams, done) =>
+        stream.pipeline(...streams, err => {
+            if (err && !firstErr) {
+                firstErr = err;
+                for (const s of [...dbListStreams, diffStream]) {
+                    s.destroy();
+                }
             }
-        })
-        .on('end', () => {
-            log.info('completed scan of database pair', { db1: dbPair[0], db2: dbPair[1] });
-            cb();
-        })
-        .on('error', err => {
-            log.error(
-                'error from diff stream',
-                { db1: dbPair[0], db2: dbPair[1], error: err.message },
-            );
-            cb(err);
+            done();
         });
+    async.parallel(
+        [
+            done => runPipeline([levelReadStream(dbs[0]), dbListStreams[0]], done),
+            done => runPipeline([levelReadStream(dbs[1]), dbListStreams[1]], done),
+            done => runPipeline([diffStream, diffStreamsSinkWriter()], done),
+        ],
+        () => {
+            if (firstErr) {
+                log.error('error during comparison of database pair', {
+                    db1: dbPair[0],
+                    db2: dbPair[1],
+                    error: firstErr.message,
+                });
+            } else {
+                log.info('completed scan of database pair', { db1: dbPair[0], db2: dbPair[1] });
+            }
+            cb(firstErr);
+        },
+    );
 }
 
 function compareDbs(dbPair, cb) {
