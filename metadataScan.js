@@ -402,10 +402,12 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
             return cb(err);
         }
         status.objectsScanned += 1;
+        // an object can be counted in several counters
+        if (keyMissing) {
+            status.objectsWithMissingKeys += 1;
+        }
         if (keyError) {
             status.objectsErrors += 1;
-        } else if (keyMissing) {
-            status.objectsWithMissingKeys += 1;
         }
         if (dupKey) {
             status.objectsWithDupKeys += 1;
