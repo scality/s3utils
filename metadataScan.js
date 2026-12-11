@@ -17,6 +17,7 @@ const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = requir
 const AbortedError = require('./MetadataScan/AbortedError');
 const httpRequest = require('./MetadataScan/httpRequest');
 const getJSON = require('./MetadataScan/getJSON');
+const getBucketVFormat = require('./MetadataScan/getBucketVFormat');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
 const BlockDigestsStorage = require('./CompareRaftMembers/BlockDigestsStorage');
 const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
@@ -28,6 +29,12 @@ const { isHelpRequested } = require('./utils/parseOptions');
 // window of versions that is not too small to be confident we can
 // catch all cases.
 const DUPLICATE_KEYS_WINDOW_SIZE = 10000;
+
+// retries of the requests getting the keys of a bucket, see async.retry()
+const RETRY_OPTIONS = {
+    times: 100,
+    interval: 5000,
+};
 
 /**
  * Kinds of issues a scan can find, in order of precedence: when
@@ -90,6 +97,36 @@ const SCAN_ISSUES = [
         description: 'objects with broken metadata (missing or invalid content-length, or invalid location array)',
     },
     {
+        counter: 'objectsWithVersionWithoutMaster',
+        logField: 'haveVersionWithoutMaster',
+        exitCode: 112,
+        description: 'objects with versioned keys but no master key',
+    },
+    {
+        counter: 'objectsWithMasterWithoutVersion',
+        logField: 'haveMasterWithoutVersion',
+        exitCode: 113,
+        description: 'objects with a master key but no versioned key of its version',
+    },
+    {
+        counter: 'objectsWithMasterNotLatest',
+        logField: 'haveMasterNotLatest',
+        exitCode: 114,
+        description: 'objects with a master key not of their latest version',
+    },
+    {
+        counter: 'objectsWithNullMasterAndNullKey',
+        logField: 'haveNullMasterAndNullKey',
+        exitCode: 115,
+        description: 'objects with a master key of a null version and a null key',
+    },
+    {
+        counter: 'objectsWithNonVersionedMasterAndVersions',
+        logField: 'haveNonVersionedMasterAndVersions',
+        exitCode: 116,
+        description: 'objects with a non-versioned master key and versioned keys',
+    },
+    {
         counter: 'objectsWithDupVersionIds',
         logField: 'haveDupVersionIds',
         exitCode: 107,
@@ -132,9 +169,16 @@ that:
    added by a manual edit of the metadata
 5. object metadata does not only hold an "infinite" version ID and
    "isNull", e.g. {"versionId":"99999999999999999999RG001  ","isNull":true}
+6. objects with versioned keys have a master key
+7. master keys of versions that are not null versions have a versioned
+   key of their version ID, which is the latest version of the object,
+   and master keys of null versions are of the latest version
+8. master keys of null versions have no null key, as an object has at
+   most one null version
+9. master keys with no "versionId" have no versioned key nor null key
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2), S3C-11340 (3) or S3C-9356 (5).
+(1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
 
 With --check-missing-sproxyd-keys, it also verifies that all sproxyd
 keys referenced by objects exist on the RING, which can help to
@@ -144,6 +188,12 @@ The script can also be used to generate block digests from the listing
 results as seen by the leader, for the purpose of finding
 discrepancies between raft members, that can be caused by bugs like
 S3C-5739.
+
+The versioning key format of each scanned bucket is fetched from the
+admin API of the leader of its raft session, at the address reported
+by bucketd. Like the listing, it is retried on errors, and the scan
+fails if all attempts fail. Buckets not in the v0 format are listed
+without their noncurrent versions, which are then not scanned.
 
 Usage:
     node metadataScan.js [OPTIONS]
@@ -178,6 +228,12 @@ Backward compatibility with the legacy script name:
  * with the usage text
  */
 class UsageError extends Error {}
+
+/**
+ * Error returned when the bucket being listed no longer exists: the
+ * scan goes on with the next bucket
+ */
+class BucketDeletedError extends Error {}
 
 /**
  * Create the status of a scan, with all counters set to zero, except
@@ -229,9 +285,11 @@ function createScanContext(config, log, stdin, signal) {
         status: createScanStatus(config),
         remainingBuckets: config.buckets || [],
         sproxydAlias: undefined,
-        // used to skip versions that have already been processed as master key
-        lastMasterKey: undefined,
-        lastMasterVersionId: undefined,
+        // state of the bucket in progress, see createBucketState()
+        bucketState: undefined,
+        // number of null versions found stored both in a master key
+        // and in a versioned key, only reported at the end of the scan
+        nullVersionsWithVersionedKey: 0,
         // helper to detect duplicate sproxyd keys
         findDuplicateSproxydKeys: undefined,
         // digests stream, to create block digests from a stream of key/value pairs
@@ -251,6 +309,31 @@ function createScanContext(config, log, stdin, signal) {
         });
     }
     return ctx;
+}
+
+/**
+ * Create the state of a bucket scan, reset at the start of each bucket
+ *
+ * @param {string} [keyMarker] - key the bucket listing resumes from
+ * @return {object} - bucket state, stored in ctx.bucketState
+ */
+function createBucketState(keyMarker) {
+    return {
+        // versioning key format of the bucket, unset if the bucket
+        // does not exist, see fetchBucketVFormat()
+        vFormat: undefined,
+        // object key of the last listed master or versioned key, see
+        // checkMasterListedFirst(). When resuming from a key, the keys
+        // listed next may be versioned keys of the same object.
+        lastObjectKey: keyMarker ? getObjectKey(keyMarker) : undefined,
+        // master key waiting for its versioned key, as { key,
+        // versionId, isNull, firstVersionListed }, see
+        // checkPendingMaster()
+        pendingMaster: null,
+        // used to skip versions that have already been processed as master key
+        lastMasterKey: undefined,
+        lastMasterVersionId: undefined,
+    };
 }
 
 /**
@@ -713,6 +796,146 @@ function getDataCheck(ctx, objectUrl, md) {
 }
 
 /**
+ * Report a versioned key listed before any master key of its object,
+ * as the master key of an object is listed first
+ *
+ * Called on each listed key, before parsing its metadata, so that
+ * keys with broken metadata are accounted for. Reported once per
+ * object, from its first listed versioned key.
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {string} key - master or versioned key
+ * @return {undefined}
+ */
+function checkMasterListedFirst(ctx, bucket, key) {
+    const objectKey = getObjectKey(key);
+    if (objectKey === ctx.bucketState.lastObjectKey) {
+        return;
+    }
+    ctx.bucketState.lastObjectKey = objectKey;
+    if (objectKey !== key) {
+        ctx.log.error('object versioned key without master key found', {
+            objectUrl: getObjectURL(bucket, objectKey),
+            versionedKeyUrl: getObjectURL(bucket, key),
+        });
+        ctx.status.objectsWithVersionWithoutMaster += 1;
+    }
+}
+
+/**
+ * Report the master key waiting for its versioned key when none of
+ * its version ID can be listed anymore, unless it is the master key
+ * of a null version, which normally has none, or a non-versioned
+ * master key, and stop waiting
+ *
+ * @param {object} ctx - scan context
+ * @param {string} objectUrl - URL of the master key
+ * @param {object} pendingMaster - ctx.bucketState.pendingMaster
+ * @return {undefined}
+ */
+function reportMasterWithoutVersion(ctx, objectUrl, pendingMaster) {
+    if (pendingMaster.versionId !== undefined && !pendingMaster.isNull) {
+        ctx.log.error('object master key without versioned key found', {
+            objectUrl,
+            versionId: pendingMaster.versionId,
+        });
+        ctx.status.objectsWithMasterWithoutVersion += 1;
+    }
+    ctx.bucketState.pendingMaster = null;
+}
+
+/**
+ * Check the versioned keys listed after the master key waiting for
+ * them, if any, as versioned keys are listed from the most recent
+ * version, i.e. from the smallest version ID:
+ *
+ * - if the first versioned key listed is of a more recent version
+ *   than the master key, the master key is not of the latest version
+ *
+ * - if no versioned key of its version ID is listed, the master key of
+ *   a version that is not a null version is without versioned key,
+ *   while the one of a null version is counted if it has one
+ *
+ * - the master key of a null version followed by a null key is
+ *   reported, as an object has at most one null version
+ *
+ * - a non-versioned master key followed by a versioned key or a null
+ *   key is reported
+ *
+ * Called on each listed key, before parsing its metadata, and at the
+ * end of the bucket.
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {string} [nextKey] - next listed master or versioned key,
+ * unset at the end of the bucket
+ * @return {undefined}
+ */
+function checkPendingMaster(ctx, bucket, nextKey) {
+    const { pendingMaster } = ctx.bucketState;
+    if (!pendingMaster) {
+        return;
+    }
+    const objectUrl = getObjectURL(bucket, pendingMaster.key);
+    if (nextKey === undefined || getObjectKey(nextKey) !== pendingMaster.key) {
+        reportMasterWithoutVersion(ctx, objectUrl, pendingMaster);
+        return;
+    }
+    if (pendingMaster.versionId === undefined) {
+        ctx.log.error('object non-versioned master key with versioned keys found', {
+            objectUrl,
+            versionedKeyUrl: getObjectURL(bucket, nextKey),
+        });
+        ctx.status.objectsWithNonVersionedMasterAndVersions += 1;
+        ctx.bucketState.pendingMaster = null;
+        return;
+    }
+    const versionId = nextKey.slice(pendingMaster.key.length + 1);
+    if (versionId === '') {
+        // the null key "key\0" of a null version not stored in the
+        // master key, listed before the other versioned keys
+        if (pendingMaster.isNull) {
+            ctx.log.error('object null master key with a null key found', {
+                objectUrl,
+                versionId: pendingMaster.versionId,
+                nullKeyUrl: getObjectURL(bucket, nextKey),
+            });
+            ctx.status.objectsWithNullMasterAndNullKey += 1;
+        }
+        return;
+    }
+    if (!pendingMaster.firstVersionListed) {
+        pendingMaster.firstVersionListed = true;
+        if (versionId < pendingMaster.versionId) {
+            ctx.log.error('object master key not of the latest version found', {
+                objectUrl,
+                versionId: pendingMaster.versionId,
+                latestVersionedKeyUrl: getObjectURL(bucket, nextKey),
+            });
+            ctx.status.objectsWithMasterNotLatest += 1;
+        }
+    }
+    if (versionId === pendingMaster.versionId) {
+        if (pendingMaster.isNull) {
+            // the latest null version is normally only stored in the
+            // master key, reported at the end of the scan
+            ctx.nullVersionsWithVersionedKey += 1;
+            if (ctx.config.verbose) {
+                ctx.log.warn('null version stored both in master and versioned key found', {
+                    objectUrl,
+                    versionedKeyUrl: getObjectURL(bucket, nextKey),
+                });
+            }
+        }
+        ctx.bucketState.pendingMaster = null;
+    } else if (versionId > pendingMaster.versionId) {
+        // only older versions are listed next
+        reportMasterWithoutVersion(ctx, objectUrl, pendingMaster);
+    }
+}
+
+/**
  * Tell whether the location of an object version may have been
  * trimmed from its listing entry, as bucketd does for big metadata,
  * e.g. of MPUs with many parts
@@ -780,22 +1003,26 @@ function listBucketIter(ctx, bucket, cb) {
     });
     getJSON(ctx.requestOptions, url, (err, resp) => {
         if (err) {
-            if (err.statusCode === 404) {
-                // the bucket was deleted during scan, so we continue to next bucket
-                status.bucketsDeleted += 1;
-                return cb(null, false);
-            }
-            return cb(err);
+            return cb(err.statusCode === 404 ? new BucketDeletedError(`bucket ${bucket} was deleted`) : err);
         }
         const { Contents, IsTruncated } = resp;
+        // A master key ending a truncated listing is left to the next
+        // listing, so that it is listed along with its first versioned
+        // keys, as consecutive listings may see different states of
+        // the bucket. Not when it is the only entry, for the scan to
+        // move forward.
+        const deferLastEntry = IsTruncated && Contents.length > 1 && !Contents[Contents.length - 1].key.includes('\0');
+        const entries = deferLastEntry ? Contents.slice(0, -1) : Contents;
 
         return async.mapLimit(
-            Contents,
+            entries,
             config.workers,
             (item, itemDone) => {
                 if (item.key.startsWith(versioning.VersioningConstants.DbPrefixes.Replay)) {
                     return itemDone();
                 }
+                checkPendingMaster(ctx, bucket, item.key);
+                checkMasterListedFirst(ctx, bucket, item.key);
                 const vidSepPos = item.key.lastIndexOf('\0');
                 const objectUrl = getObjectURL(bucket, item.key);
                 let digestKey = item.key;
@@ -823,14 +1050,28 @@ function listBucketIter(ctx, bucket, cb) {
                         // the fetched metadata
                         keepFirstVersionId(item.value, md);
                     }
-                    ctx.lastMasterKey = item.key;
-                    ctx.lastMasterVersionId = md.versionId;
+                    ctx.bucketState.lastMasterKey = item.key;
+                    ctx.bucketState.lastMasterVersionId = md.versionId;
+                    // master keys other than PHDs are checked against
+                    // the keys listed next (in v0 buckets), see
+                    // checkPendingMaster()
+                    if (
+                        ctx.bucketState.vFormat === versioning.VersioningConstants.BucketVersioningKeyFormat.v0 &&
+                        !md.isPHD
+                    ) {
+                        ctx.bucketState.pendingMaster = {
+                            key: item.key,
+                            versionId: md.versionId,
+                            isNull: Boolean(md.isNull),
+                        };
+                    }
                     if (md.versionId) {
                         digestKey = `${item.key}\0${md.versionId}`;
                     }
                 } else {
                     const masterKey = item.key.slice(0, vidSepPos);
-                    if (masterKey === ctx.lastMasterKey && md.versionId === ctx.lastMasterVersionId) {
+                    const { lastMasterKey, lastMasterVersionId } = ctx.bucketState;
+                    if (masterKey === lastMasterKey && md.versionId === lastMasterVersionId) {
                         // we have already processed this versioned key as
                         // the master key, so skip it
                         ctx.findDuplicateSproxydKeys.skipVersion();
@@ -887,7 +1128,7 @@ function listBucketIter(ctx, bucket, cb) {
                     return cb(ctx.digestsError);
                 }
                 if (IsTruncated) {
-                    status.KeyMarker = Contents[Contents.length - 1].key;
+                    status.KeyMarker = entries[entries.length - 1].key;
                 }
                 if (digestsStream) {
                     items.forEach(item => {
@@ -908,19 +1149,81 @@ function listBucketIter(ctx, bucket, cb) {
     });
 }
 
+/**
+ * Fetch the versioning key format of a bucket into ctx.bucketState,
+ * retrying on errors, and warning about buckets not in the v0 format,
+ * whose noncurrent versions are not listed
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {function} cb - callback(err): err is an AbortedError, a 404
+ * error (not retried), or the last error if all attempts failed. If
+ * the bucket does not exist, ctx.bucketState.vFormat is left unset, as
+ * the listing reports it.
+ * @return {undefined}
+ */
+function fetchBucketVFormat(ctx, bucket, cb) {
+    const { BucketVersioningKeyFormat } = versioning.VersioningConstants;
+    return async.retry(
+        {
+            ...RETRY_OPTIONS,
+            // a 404 does not change on retry: either the bucket does
+            // not exist, or the leader does not serve the route
+            errorFilter: err => !(err instanceof AbortedError) && err.statusCode !== 404,
+        },
+        done => getBucketVFormat(ctx.requestOptions, ctx.config.bucketdHostport, bucket, done),
+        (err, vFormat) => {
+            if (err && err.bucketNotFound) {
+                return cb();
+            }
+            if (err) {
+                return cb(err);
+            }
+            ctx.bucketState.vFormat = vFormat;
+            if (vFormat !== BucketVersioningKeyFormat.v0) {
+                ctx.log.warn('bucket not in v0 versioning key format: noncurrent versions are not scanned', {
+                    bucket,
+                    vFormat,
+                });
+            }
+            return cb();
+        },
+    );
+}
+
+/**
+ * Get the object key of a master or versioned key
+ *
+ * @param {string} key - master or versioned key
+ * @return {string} - object key
+ */
+function getObjectKey(key) {
+    const vidSepPos = key.lastIndexOf('\0');
+    return vidSepPos === -1 ? key : key.slice(0, vidSepPos);
+}
+
 function listBucket(ctx, bucket, cb) {
     ctx.status.bucketInProgress = bucket;
 
+    ctx.bucketState = createBucketState(ctx.status.KeyMarker);
     ctx.findDuplicateSproxydKeys = new FindDuplicateSproxydKeys(DUPLICATE_KEYS_WINDOW_SIZE);
 
     logProgress(ctx, 'start scanning bucket');
+    async.series([done => fetchBucketVFormat(ctx, bucket, done), done => listBucketKeys(ctx, bucket, done)], err =>
+        cb(err),
+    );
+}
+
+function listBucketKeys(ctx, bucket, cb) {
     async.doWhilst(
         done =>
             async.retry(
                 {
-                    times: 100,
-                    interval: 5000,
-                    errorFilter: err => !(err instanceof AbortedError) && err !== ctx.digestsError,
+                    ...RETRY_OPTIONS,
+                    errorFilter: err =>
+                        !(err instanceof AbortedError) &&
+                        !(err instanceof BucketDeletedError) &&
+                        err !== ctx.digestsError,
                 },
                 _done => listBucketIter(ctx, bucket, _done),
                 done,
@@ -932,13 +1235,21 @@ function listBucket(ctx, bucket, cb) {
                 // last status logged when stopping the scan
                 return cb(err);
             }
+            if (err instanceof BucketDeletedError) {
+                // the bucket was deleted during scan, so we continue
+                // to next bucket
+                ctx.status.bucketsDeleted += 1;
+            } else if (!err) {
+                // a master key ending the bucket has no versioned key
+                checkPendingMaster(ctx, bucket);
+            }
             ctx.status.bucketInProgress = null;
             ctx.status.KeyMarker = '';
             if (ctx.digestsStream) {
                 // flush the digests stream to output the last bucket block
                 ctx.digestsStream.flush();
             }
-            return cb(err);
+            return cb(err instanceof BucketDeletedError ? null : err);
         },
     );
 }
@@ -1081,6 +1392,12 @@ function main(ctx, cb) {
                 logProgress(ctx, 'last status');
                 return cb(err);
             }
+            if (ctx.nullVersionsWithVersionedKey > 0) {
+                ctx.log.warn('null versions stored both in master and versioned keys found', {
+                    count: ctx.nullVersionsWithVersionedKey,
+                    ...(config.verbose ? {} : { hint: 'run with --verbose to log each of them' }),
+                });
+            }
             logProgress(ctx, 'completed scan');
             return cb(null, getExitCode(ctx.status));
         }),
@@ -1222,7 +1539,7 @@ if (require.main === module) {
             // is logged before exiting
             abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
             // shell convention, to tell an interrupted scan from a
-            // completed one (0 or 101-111) and from a failed one (1)
+            // completed one (0 or 101-116) and from a failed one (1)
             process.exit(128 + os.constants.signals[signal]);
         });
     }

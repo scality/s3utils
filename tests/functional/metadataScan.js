@@ -110,11 +110,19 @@ describe('metadataScan', () => {
 
     /**
      * Create a bucket with objects, deleted after the test
+     *
+     * @param {object} objects - see createBucketWithObjects()
+     * @param {object} [options] - see createBucket(): without a
+     * "vFormat" option, the format is the default one of the
+     * environment. Note that in v0 format, getting a PHD master key
+     * returns 404, and makes repd repair it, deleting it if there is
+     * no version left.
+     * @return {Promise<string>} - bucket name
      */
-    async function setupBucket(objects) {
+    async function setupBucket(objects, options) {
         const bucket = uniqueBucketName('metadatascan');
         createdBuckets.push(bucket);
-        await createBucketWithObjects(bucket, objects);
+        await createBucketWithObjects(bucket, objects, options);
         return bucket;
     }
 
@@ -475,11 +483,37 @@ describe('metadataScan', () => {
                 haveEmptyMetadata: 0,
                 haveInfiniteVersionIdStub: 0,
                 haveBrokenMetadata: 0,
+                haveVersionWithoutMaster: 0,
+                haveMasterWithoutVersion: 0,
+                haveMasterNotLatest: 0,
+                haveNullMasterAndNullKey: 0,
+                haveNonVersionedMasterAndVersions: 0,
                 haveDupVersionIds: 0,
                 haveTrailingWhitespace: 0,
                 errors: 0,
                 url: 's3://',
             });
+        });
+
+        it('should warn about buckets not in the v0 versioning key format', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            const v0Bucket = await setupBucket({ obj: objectMD([key1]) }, { vFormat: 'v0' });
+            const v1Bucket = await setupBucket({ obj: objectMD([key2]) }, { vFormat: 'v1' });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', `${v0Bucket},${v1Bucket}`]);
+
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({
+                objectsScanned: 2,
+                objectsErrors: 0,
+            });
+            expect(logs.filter(entry => entry.level === 'warn')).toEqual([
+                {
+                    level: 'warn',
+                    message: 'bucket not in v0 versioning key format: noncurrent versions are not scanned',
+                    data: { bucket: v1Bucket, vFormat: 'v1' },
+                },
+            ]);
         });
 
         it('should detect sproxyd keys shared by multiple objects', async () => {
@@ -565,7 +599,8 @@ describe('metadataScan', () => {
                 'invalid': `${JSON.stringify(objectMD([key2]))}}`,
                 'not-object': JSON.stringify([objectMD([key2])]),
                 // the versioned key of a master key with truncated
-                // metadata is scanned on its own
+                // metadata is scanned on its own, and not reported
+                // as without master key
                 'versioned': JSON.stringify(objectMD([key3], { versionId: 'v1' })).slice(0, -10),
                 'versioned\0v1': objectMD([key3], { versionId: 'v1' }),
                 // shares a key with the object with malformed metadata,
@@ -583,6 +618,7 @@ describe('metadataScan', () => {
                 objectsWithTruncatedMetadata: 2,
                 objectsWithMalformedMetadata: 2,
                 objectsWithDupKeys: 0,
+                objectsWithVersionWithoutMaster: 0,
                 objectsErrors: 0,
             });
             const truncatedLogs = findLogs(logs, 'object with truncated metadata found');
@@ -796,6 +832,266 @@ describe('metadataScan', () => {
             ]);
         });
 
+        it('should detect objects with versioned keys but no master key', async () => {
+            const [key1, key2, key3] = newSproxydKeys(3);
+            const bucket = await setupBucket(
+                {
+                    'orphan\0v1': objectMD([key1], { versionId: 'v1' }),
+                    'orphan\0v2': objectMD([key2], { versionId: 'v2' }),
+                    'versioned': objectMD([key3], { versionId: 'v1' }),
+                    'versioned\0v1': objectMD([key3], { versionId: 'v1' }),
+                },
+                { vFormat: 'v0' },
+            );
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(112);
+            expect(status).toMatchObject({
+                // both versions of "orphan" and "versioned"
+                objectsScanned: 3,
+                objectsWithVersionWithoutMaster: 1,
+            });
+            expect(findLogs(logs, 'object versioned key without master key found').map(entry => entry.data)).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/orphan`,
+                    versionedKeyUrl: `s3://${bucket}/orphan%00v1`,
+                },
+            ]);
+
+            // a versioned key not listed first is reported across listings
+            const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', '1']);
+            expect(pagedScan.status).toEqual(status);
+
+            // resuming from a master key, its versioned keys are listed first
+            const resumedScan = await runScan(['--buckets', bucket, '--from-url', `s3://${bucket}/versioned`]);
+            expect(resumedScan.exitCode).toBe(0);
+            expect(resumedScan.status).toMatchObject({
+                objectsScanned: 1,
+                objectsWithVersionWithoutMaster: 0,
+            });
+        });
+
+        it('should detect master keys without versioned key of their version', async () => {
+            const keys = newSproxydKeys(9);
+            const objects = {
+                // only an older versioned key: more recent versions have
+                // smaller version IDs
+                'deleted': objectMD([keys[0]], { versionId: 'v1' }),
+                'deleted\0v2': objectMD([keys[1]], { versionId: 'v2' }),
+                // no versioned key
+                'lonely': objectMD([keys[2]], { versionId: 'v1' }),
+                // only a newer versioned key: also not of the latest version
+                'newer-only': objectMD([keys[7]], { versionId: 'v2' }),
+                'newer-only\0v1': objectMD([keys[8]], { versionId: 'v1' }),
+                // not to be reported: no version ID, null version or PHD
+                'non-versioned': objectMD([keys[3]]),
+                'null': objectMD([keys[4]], { versionId: 'v1', isNull: true }),
+                'phd': { isPHD: true, versionId: 'v1' },
+                'versioned': objectMD([keys[5]], { versionId: 'v1' }),
+                'versioned\0v1': objectMD([keys[5]], { versionId: 'v1' }),
+                // no versioned key, ending the bucket
+                'zz-last': objectMD([keys[6]], { versionId: 'v1' }),
+            };
+            const bucket = await setupBucket(objects, { vFormat: 'v0' });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(113);
+            expect(status).toMatchObject({
+                objectsWithVersionWithoutMaster: 0,
+                objectsWithMasterWithoutVersion: 4,
+                objectsWithMasterNotLatest: 1,
+            });
+            expect(findLogs(logs, 'object master key without versioned key found').map(entry => entry.data)).toEqual([
+                { objectUrl: `s3://${bucket}/deleted`, versionId: 'v1' },
+                { objectUrl: `s3://${bucket}/lonely`, versionId: 'v1' },
+                { objectUrl: `s3://${bucket}/newer-only`, versionId: 'v2' },
+                { objectUrl: `s3://${bucket}/zz-last`, versionId: 'v1' },
+            ]);
+            expect(
+                findLogs(logs, 'object master key not of the latest version found').map(entry => entry.data),
+            ).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/newer-only`,
+                    versionId: 'v2',
+                    latestVersionedKeyUrl: `s3://${bucket}/newer-only%00v1`,
+                },
+            ]);
+
+            // master keys ending a listing page wait for the next one
+            for (const listingLimit of ['1', '2']) {
+                const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', listingLimit]);
+                expect(pagedScan.status).toEqual(status);
+            }
+
+            // only checked in v0 buckets
+            const v1Bucket = await setupBucket(objects, { vFormat: 'v1' });
+            const v1Scan = await runScan(['--buckets', v1Bucket]);
+            expect(v1Scan.status.objectsWithMasterWithoutVersion).toBe(0);
+        });
+
+        it('should detect master keys not of the latest version', async () => {
+            const keys = newSproxydKeys(7);
+            const objects = {
+                // a newer versioned key is listed before the one of
+                // the master key
+                'not-latest': objectMD([keys[0]], { versionId: 'v2' }),
+                'not-latest\0v1': objectMD([keys[1]], { versionId: 'v1' }),
+                'not-latest\0v2': objectMD([keys[0]], { versionId: 'v2' }),
+                // a null version followed by a newer versioned key
+                'null-not-latest': objectMD([keys[5]], { versionId: 'v2', isNull: true }),
+                'null-not-latest\0v1': objectMD([keys[6]], { versionId: 'v1' }),
+                // the null key of a null version is listed before the
+                // versioned key of the master key
+                'null-key': objectMD([keys[2]], { versionId: 'v2' }),
+                'null-key\0': objectMD([keys[3]], { versionId: 'v3', isNull: true, isNull2: true }),
+                'null-key\0v2': objectMD([keys[2]], { versionId: 'v2' }),
+                'versioned': objectMD([keys[4]], { versionId: 'v1' }),
+                'versioned\0v1': objectMD([keys[4]], { versionId: 'v1' }),
+            };
+            const bucket = await setupBucket(objects, { vFormat: 'v0' });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(114);
+            expect(status).toMatchObject({
+                objectsWithMasterWithoutVersion: 0,
+                objectsWithMasterNotLatest: 2,
+                objectsWithNullMasterAndNullKey: 0,
+            });
+            expect(
+                findLogs(logs, 'object master key not of the latest version found').map(entry => entry.data),
+            ).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/not-latest`,
+                    versionId: 'v2',
+                    latestVersionedKeyUrl: `s3://${bucket}/not-latest%00v1`,
+                },
+                {
+                    objectUrl: `s3://${bucket}/null-not-latest`,
+                    versionId: 'v2',
+                    latestVersionedKeyUrl: `s3://${bucket}/null-not-latest%00v1`,
+                },
+            ]);
+
+            for (const listingLimit of ['1', '2']) {
+                const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', listingLimit]);
+                expect(pagedScan.status).toEqual(status);
+            }
+        });
+
+        it('should detect non-versioned master keys with versioned keys', async () => {
+            const keys = newSproxydKeys(6);
+            const bucket = await setupBucket(
+                {
+                    // followed by versioned keys: reported once
+                    'with-versions': objectMD([keys[0]]),
+                    'with-versions\0v1': objectMD([keys[1]], { versionId: 'v1' }),
+                    'with-versions\0v2': objectMD([keys[2]], { versionId: 'v2' }),
+                    // followed by a null key
+                    'with-null-key': objectMD([keys[3]]),
+                    'with-null-key\0': objectMD([keys[4]], { versionId: 'v1', isNull: true, isNull2: true }),
+                    // not to be reported: no versioned key
+                    'alone': objectMD([keys[5]]),
+                },
+                { vFormat: 'v0' },
+            );
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(116);
+            expect(status).toMatchObject({
+                objectsWithMasterWithoutVersion: 0,
+                objectsWithNonVersionedMasterAndVersions: 2,
+            });
+            expect(
+                findLogs(logs, 'object non-versioned master key with versioned keys found').map(entry => entry.data),
+            ).toEqual([
+                { objectUrl: `s3://${bucket}/with-null-key`, versionedKeyUrl: `s3://${bucket}/with-null-key%00` },
+                { objectUrl: `s3://${bucket}/with-versions`, versionedKeyUrl: `s3://${bucket}/with-versions%00v1` },
+            ]);
+        });
+
+        it('should detect master keys of null versions with a null key', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            const bucket = await setupBucket(
+                {
+                    'null-master': objectMD([key1], { versionId: 'v2', isNull: true }),
+                    'null-master\0': objectMD([key2], { versionId: 'v1', isNull: true, isNull2: true }),
+                },
+                { vFormat: 'v0' },
+            );
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(115);
+            expect(status).toMatchObject({
+                objectsWithMasterWithoutVersion: 0,
+                objectsWithMasterNotLatest: 0,
+                objectsWithNullMasterAndNullKey: 1,
+            });
+            expect(findLogs(logs, 'object null master key with a null key found').map(entry => entry.data)).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/null-master`,
+                    versionId: 'v2',
+                    nullKeyUrl: `s3://${bucket}/null-master%00`,
+                },
+            ]);
+        });
+
+        it('should count null versions stored both in master and versioned keys', async () => {
+            const keys = newSproxydKeys(5);
+            const bucket = await setupBucket(
+                {
+                    // counted
+                    'null-dup1': objectMD([keys[0]], { versionId: 'v1', isNull: true }),
+                    'null-dup1\0v1': objectMD([keys[0]], { versionId: 'v1', isNull: true }),
+                    'null-dup2': objectMD([keys[1]], { versionId: 'v1', isNull: true }),
+                    'null-dup2\0v1': objectMD([keys[1]], { versionId: 'v1', isNull: true }),
+                    // not counted: no versioned key, or only of an older
+                    // version that is not null
+                    'null-only': objectMD([keys[2]], { versionId: 'v1', isNull: true }),
+                    'null-and-older-version': objectMD([keys[3]], { versionId: 'v1', isNull: true }),
+                    'null-and-older-version\0v2': objectMD([keys[4]], { versionId: 'v2' }),
+                },
+                { vFormat: 'v0' },
+            );
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            // not an issue
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({
+                objectsWithMasterWithoutVersion: 0,
+                objectsWithMasterNotLatest: 0,
+            });
+            expect(findLogs(logs, 'null versions stored both in master and versioned keys found')).toEqual([
+                {
+                    level: 'warn',
+                    message: 'null versions stored both in master and versioned keys found',
+                    data: { count: 2, hint: 'run with --verbose to log each of them' },
+                },
+            ]);
+            expect(findLogs(logs, 'null version stored both in master and versioned key found')).toEqual([]);
+
+            // each of them is logged in verbose mode
+            const verboseScan = await runScan(['--buckets', bucket, '--verbose']);
+            expect(
+                findLogs(verboseScan.logs, 'null version stored both in master and versioned key found').map(
+                    entry => entry.data,
+                ),
+            ).toEqual([
+                { objectUrl: `s3://${bucket}/null-dup1`, versionedKeyUrl: `s3://${bucket}/null-dup1%00v1` },
+                { objectUrl: `s3://${bucket}/null-dup2`, versionedKeyUrl: `s3://${bucket}/null-dup2%00v1` },
+            ]);
+            expect(
+                findLogs(verboseScan.logs, 'null versions stored both in master and versioned keys found').map(
+                    entry => entry.data,
+                ),
+            ).toEqual([{ count: 2 }]);
+        });
+
         it('should only scan MPU objects with --mpu-only', async () => {
             const [key1, key2, key3] = newSproxydKeys(3);
             const bucket = await setupBucket({
@@ -812,21 +1108,24 @@ describe('metadataScan', () => {
             });
         });
 
-        it('should give the same results when listing one key at a time', async () => {
+        // with a limit of 1, each master key is listed alone; with a
+        // limit of 2, master keys ending a listing page are listed
+        // again in the next page, and must only be processed once
+        it.each([1, 2])('should give the same results when listing %i key(s) at a time', async listingLimit => {
             const [key1, key2, key3, key4] = newSproxydKeys(4);
             const bucket = await setupBucket({
                 'object1': objectMD([key1]),
                 'object2': objectMD([key2]),
                 // duplicate key of object1, found in a later listing page
                 'object3': objectMD([key3, key1]),
-                // the versioned key matching the master key is listed
-                // in the next page, and must still be skipped
+                // the versioned key matching the master key may be
+                // listed in the next page, and must still be skipped
                 'versioned': objectMD([key4], { versionId: 'v1' }),
                 'versioned\0v1': objectMD([key4], { versionId: 'v1' }),
             });
 
             const defaultScan = await runScan(['--buckets', bucket]);
-            const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', '1']);
+            const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', `${listingLimit}`]);
 
             expect(pagedScan.exitCode).toBe(102);
             expect(pagedScan.status).toMatchObject({

@@ -70,7 +70,8 @@ const OPTIONS = {
         default: 100,
     },
     verbose: {
-        description: 'more verbose output (shows one line for every sproxyd key)',
+        description:
+            'more verbose output (shows one line for every sproxyd key, and for every null version stored both in master and versioned keys)',
         type: 'boolean',
         default: false,
     },

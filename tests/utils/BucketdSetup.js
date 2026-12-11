@@ -19,7 +19,7 @@ function objectURL(bucket, key) {
 
 async function checkedFetch(method, url, body) {
     const res = await fetch(url, { method, body });
-    if (res.status !== 200) {
+    if (!res.ok) {
         throw new Error(`${method} ${url} returned status ${res.status}`);
     }
     return res;
@@ -36,13 +36,51 @@ function uniqueBucketName(prefix) {
 }
 
 /**
+ * Set the versioning key format of the buckets created from now on
+ *
+ * It is set on all members of all raft sessions, as a bucket gets the
+ * format configured on the leader of its raft session when created.
+ *
+ * @param {string} vFormat - versioning key format, "v0" or "v1"
+ * @return {Promise<function>} - resolves with an async function
+ * restoring the previous format of each member
+ */
+async function setNewBucketsVFormat(vFormat) {
+    const raftSessions = await (await checkedFetch('GET', `${bucketdURL}/_/raft_sessions`)).json();
+    const urls = raftSessions.flatMap(({ raftMembers }) =>
+        raftMembers.map(({ host, adminPort }) => `http://${host}:${adminPort}/_/configuration/new_buckets_vformat`),
+    );
+    const previousVFormats = [];
+    for (const url of urls) {
+        previousVFormats.push(await (await checkedFetch('GET', url)).text());
+        await checkedFetch('PUT', url, vFormat);
+    }
+    return async () => {
+        for (const [index, url] of urls.entries()) {
+            await checkedFetch('PUT', url, previousVFormats[index]);
+        }
+    };
+}
+
+/**
  * Create a bucket in bucketd
  *
  * @param {string} bucket - bucket name
+ * @param {object} [options] - options
+ * @param {string} [options.vFormat] - versioning key format of the
+ * bucket, "v0" or "v1", defaults to the one configured on its raft
+ * session leader, see setNewBucketsVFormat()
  * @return {Promise<undefined>} - resolves when created
  */
-async function createBucket(bucket) {
-    await checkedFetch('POST', bucketURL(bucket), '{}');
+async function createBucket(bucket, { vFormat } = {}) {
+    const restoreVFormat = vFormat && (await setNewBucketsVFormat(vFormat));
+    try {
+        await checkedFetch('POST', bucketURL(bucket), '{}');
+    } finally {
+        if (restoreVFormat) {
+            await restoreVFormat();
+        }
+    }
 }
 
 /**
@@ -66,10 +104,11 @@ async function putObjectMD(bucket, key, md) {
  * @param {string} bucket - bucket name
  * @param {object} objects - object metadata keyed by object key,
  * see putObjectMD()
+ * @param {object} [options] - options, see createBucket()
  * @return {Promise<undefined>} - resolves when created
  */
-async function createBucketWithObjects(bucket, objects) {
-    await createBucket(bucket);
+async function createBucketWithObjects(bucket, objects, options) {
+    await createBucket(bucket, options);
     for (const [key, md] of Object.entries(objects)) {
         await putObjectMD(bucket, key, md);
     }
@@ -129,6 +168,7 @@ async function getBucketRaftSession(bucket) {
 module.exports = {
     bucketdHostport,
     uniqueBucketName,
+    setNewBucketsVFormat,
     createBucket,
     putObjectMD,
     createBucketWithObjects,
