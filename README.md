@@ -445,7 +445,8 @@ that:
    "isNull", e.g. `{"versionId":"99999999999999999999RG001  ","isNull":true}`
 6. objects with versioned keys have a master key
 7. master keys of versions that are not null versions have a versioned
-   key of their version ID
+   key of their version ID, which is the latest version of the object,
+   and master keys of null versions are of the latest version
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
 (1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
@@ -560,6 +561,8 @@ log line gives all the counters.
       found objects with versioned keys but no master key
   113
       found objects with a master key but no versioned key of its version
+  114
+      found objects with a master key not of their latest version
   107
       found objects with a duplicate "versionId" metadata field
   110
@@ -669,6 +672,10 @@ Logged fields:
 * **haveMasterWithoutVersion**: number of objects found with a master
   key of a version that is not a null version, but no versioned key
   of its version ID
+
+* **haveMasterNotLatest**: number of objects found with a master key
+  not of their latest version, i.e. whose first versioned key is of a
+  more recent version
 
 * **haveDupVersionIds**: number of objects found with a duplicate
   "versionId" field in their master metadata
@@ -1028,9 +1035,31 @@ scanned normally.
 
 Logged fields:
 
-* **objectUrl**: URL of the master key: `s3://bucket/object`
+- **objectUrl**: URL of the master key: `s3://bucket/object`
 
-* **versionId**: version ID of the master key
+- **versionId**: version ID of the master key
+
+```
+object master key not of the latest version found
+```
+
+This message is reported when the first versioned key listed after a
+master key, other than a PHD, is of a more recent version than the
+master key, i.e. has a smaller version ID, as versioned keys are
+listed from the most recent version. The null key of a null version
+(`object%00`) is not taken into account. If the master key, of a
+version that is not a null version, also has no versioned key of its
+version ID, it is also reported as without versioned key. The object
+is otherwise scanned normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the master key: `s3://bucket/object`
+
+- **versionId**: version ID of the master key
+
+- **latestVersionedKeyUrl**: URL of the first versioned key listed,
+  of the latest version: `s3://bucket/object%00UrlEncodedVersionId`
 
 # Compare follower's databases against leader view
 
