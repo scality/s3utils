@@ -497,6 +497,7 @@ describe('metadataScan', () => {
                 haveVersionWithoutMaster: 0,
                 haveMasterWithoutVersion: 0,
                 haveMasterNotLatest: 0,
+                haveNullMasterAndNullKey: 0,
                 haveDupVersionIds: 0,
                 haveTrailingWhitespace: 0,
                 errors: 0,
@@ -969,6 +970,7 @@ describe('metadataScan', () => {
             expect(status).toMatchObject({
                 objectsWithMasterWithoutVersion: 0,
                 objectsWithMasterNotLatest: 2,
+                objectsWithNullMasterAndNullKey: 0,
             });
             expect(
                 findLogs(logs, 'object master key not of the latest version found').map(entry => entry.data),
@@ -989,6 +991,33 @@ describe('metadataScan', () => {
                 const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', listingLimit]);
                 expect(pagedScan.status).toEqual(status);
             }
+        });
+
+        it('should detect master keys of null versions with a null key', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            const bucket = await setupBucket(
+                {
+                    'null-master': objectMD([key1], { versionId: 'v2', isNull: true }),
+                    'null-master\0': objectMD([key2], { versionId: 'v1', isNull: true, isNull2: true }),
+                },
+                { vFormat: 'v0' },
+            );
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(115);
+            expect(status).toMatchObject({
+                objectsWithMasterWithoutVersion: 0,
+                objectsWithMasterNotLatest: 0,
+                objectsWithNullMasterAndNullKey: 1,
+            });
+            expect(findLogs(logs, 'object null master key with a null key found').map(entry => entry.data)).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/null-master`,
+                    versionId: 'v2',
+                    nullKeyUrl: `s3://${bucket}/null-master?versionId=null`,
+                },
+            ]);
         });
 
         it('should count null versions stored both in master and versioned keys', async () => {

@@ -83,7 +83,15 @@ function findObjectIssues(bucket, state) {
     if (!masterInfo || masterInfo.isPHD || masterInfo.versionId === undefined) {
         return issues;
     }
-    const { versionId } = masterInfo;
+    const { versionId, isNull } = masterInfo;
+    if (isNull && nullKey) {
+        // an object has at most one null version
+        issues.push({
+            counter: 'objectsWithNullMasterAndNullKey',
+            message: 'object null master key with a null key found',
+            data: { objectUrl, versionId, nullKeyUrl: getObjectURL(bucket, objectKey, nullKey.versionId) },
+        });
+    }
     // more recent versions have smaller version IDs
     if (latestVersionId && latestVersionId < versionId) {
         issues.push({
