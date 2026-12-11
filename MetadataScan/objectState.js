@@ -69,7 +69,7 @@ function isMasterVersionMissing({ masterInfo, hasMasterVersion }) {
  * status counter to update, and message and data to log
  */
 function findObjectIssues(bucket, state) {
-    const { objectKey, master, nullKey, latestVersionId } = state;
+    const { objectKey, master, masterInfo, nullKey, latestVersionId } = state;
     const objectUrl = getObjectURL(bucket, objectKey);
     const firstVersionId = nullKey ? nullKey.versionId : latestVersionId;
     const issues = [];
@@ -80,11 +80,23 @@ function findObjectIssues(bucket, state) {
             data: { objectUrl, versionedKeyUrl: getObjectURL(bucket, objectKey, firstVersionId) },
         });
     }
+    if (!masterInfo || masterInfo.isPHD || masterInfo.versionId === undefined) {
+        return issues;
+    }
+    const { versionId } = masterInfo;
+    // more recent versions have smaller version IDs
+    if (latestVersionId && latestVersionId < versionId) {
+        issues.push({
+            counter: 'objectsWithMasterNotLatest',
+            message: 'object master key not of the latest version found',
+            data: { objectUrl, versionId, latestVersionedKeyUrl: getObjectURL(bucket, objectKey, latestVersionId) },
+        });
+    }
     if (isMasterVersionMissing(state)) {
         issues.push({
             counter: 'objectsWithMasterWithoutVersion',
             message: 'object master key without versioned key found',
-            data: { objectUrl, versionId: state.masterInfo.versionId },
+            data: { objectUrl, versionId },
         });
     }
     return issues;

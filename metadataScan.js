@@ -107,6 +107,12 @@ const SCAN_ISSUES = [
         description: 'objects with a master key but no versioned key of its version',
     },
     {
+        counter: 'objectsWithMasterNotLatest',
+        logField: 'haveMasterNotLatest',
+        exitCode: 114,
+        description: 'objects with a master key not of their latest version',
+    },
+    {
         counter: 'objectsWithDupVersionIds',
         logField: 'haveDupVersionIds',
         exitCode: 107,
@@ -152,7 +158,8 @@ that:
    "isNull", e.g. {"versionId":"99999999999999999999RG001  ","isNull":true}
 6. objects with versioned keys have a master key
 7. master keys of versions that are not null versions have a versioned
-   key of their version ID
+   key of their version ID, which is the latest version of the object,
+   and master keys of null versions are of the latest version
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
 (1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
