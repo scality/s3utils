@@ -469,10 +469,13 @@ describe('metadataScan', () => {
             expect(summary[0].data).toEqual({
                 skipped: 0,
                 scanned: 4,
+                haveTruncatedMetadata: 0,
+                haveMalformedMetadata: 0,
                 haveDupKeys: 0,
                 haveEmptyMetadata: 0,
                 haveBrokenMetadata: 0,
                 haveDupVersionIds: 0,
+                haveTrailingWhitespace: 0,
                 errors: 0,
                 url: 's3://',
             });
@@ -517,6 +520,126 @@ describe('metadataScan', () => {
             const emptyLogs = findLogs(logs, 'object with empty metadata found');
             expect(emptyLogs).toHaveLength(1);
             expect(emptyLogs[0].data.objectUrl).toBe(`s3://${bucket}/empty-md`);
+        });
+
+        it('should detect objects with truncated or malformed metadata', async () => {
+            const [key1, key2, key3, key4, key5] = newSproxydKeys(5);
+            const truncatedMD = JSON.stringify(objectMD([key1])).slice(0, 40);
+            const bucket = await setupBucket({
+                'truncated': truncatedMD,
+                'invalid': `${JSON.stringify(objectMD([key2]))}}`,
+                'not-object': JSON.stringify([objectMD([key2])]),
+                // the versioned key of a master key with truncated
+                // metadata is scanned on its own
+                'versioned': JSON.stringify(objectMD([key3], { versionId: 'v1' })).slice(0, -10),
+                'versioned\0v1': objectMD([key3], { versionId: 'v1' }),
+                // shares a key with the object with malformed metadata,
+                // which is not checked for duplicates
+                'regular': objectMD([key4, key2]),
+                'regular2': objectMD([key5]),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            // truncated metadata take precedence in the exit code
+            expect(exitCode).toBe(108);
+            expect(status).toMatchObject({
+                objectsScanned: 7,
+                objectsWithTruncatedMetadata: 2,
+                objectsWithMalformedMetadata: 2,
+                objectsWithDupKeys: 0,
+                objectsErrors: 0,
+            });
+            const truncatedLogs = findLogs(logs, 'object with truncated metadata found');
+            expect(truncatedLogs.map(entry => entry.data.objectUrl).sort()).toEqual([
+                `s3://${bucket}/truncated`,
+                `s3://${bucket}/versioned`,
+            ]);
+            expect(truncatedLogs.find(entry => entry.data.objectUrl === `s3://${bucket}/truncated`).data).toEqual({
+                objectUrl: `s3://${bucket}/truncated`,
+                metadataSize: 40,
+                error: { message: expect.any(String) },
+            });
+            const malformedLogs = findLogs(logs, 'object with malformed metadata found');
+            expect(malformedLogs.map(entry => entry.data.objectUrl).sort()).toEqual([
+                `s3://${bucket}/invalid`,
+                `s3://${bucket}/not-object`,
+            ]);
+            expect(
+                malformedLogs.find(entry => entry.data.objectUrl === `s3://${bucket}/not-object`).data.error,
+            ).toEqual({
+                message: 'metadata is an array, not a JSON object',
+            });
+            // only the valid metadata had their sproxyd keys checked
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD ')).sort()).toEqual(
+                [key3, key4, key2, key5].map(key => `HEAD /${fakeSproxyd.alias}/${key}`).sort(),
+            );
+            const summary = findLogs(logs, 'completed scan');
+            expect(summary).toHaveLength(1);
+            expect(summary[0].data).toMatchObject({
+                haveTruncatedMetadata: 2,
+                haveMalformedMetadata: 2,
+            });
+        });
+
+        it('should detect objects with trailing whitespace in metadata and still check them', async () => {
+            const [key1, key2, key3] = newSproxydKeys(3);
+            const bigObjectKeys = newSproxydKeys(200);
+            const bigObjectMD = `${JSON.stringify(mpuObjectMD(bigObjectKeys))}\n`;
+            expect(bigObjectMD.length).toBeGreaterThanOrEqual(TRIM_METADATA_MIN_BLOB_SIZE);
+            const bucket = await setupBucket({
+                'trailing-newline': `${JSON.stringify(objectMD([key1]))}\n`,
+                // the versioned key is skipped as already processed
+                // as the master key, but still checked as a stored
+                // entry of its own
+                'versioned': `${JSON.stringify(objectMD([key2], { versionId: 'v1' }))}\r\n`,
+                'versioned\0v1': `${JSON.stringify(objectMD([key2], { versionId: 'v1' }))} `,
+                // reported once, whether from the listing entry or
+                // from the fetched metadata if trimmed from the listing
+                'big-mpu': bigObjectMD,
+                'regular': objectMD([key3]),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(110);
+            expect(status).toMatchObject({
+                objectsScanned: 4,
+                objectsWithTrailingWhitespace: 4,
+                objectsWithTruncatedMetadata: 0,
+                objectsWithMalformedMetadata: 0,
+                objectsErrors: 0,
+            });
+            const whitespaceLogs = findLogs(logs, 'object with trailing whitespace in metadata found');
+            expect(whitespaceLogs.map(entry => entry.data.objectUrl).sort()).toEqual(
+                [
+                    `s3://${bucket}/trailing-newline`,
+                    `s3://${bucket}/versioned`,
+                    `s3://${bucket}/versioned%00v1`,
+                    `s3://${bucket}/big-mpu`,
+                ].sort(),
+            );
+            // objects with trailing whitespace had their sproxyd keys checked
+            const checkedKeys = fakeSproxyd.requests.filter(req => req.startsWith('HEAD '));
+            for (const key of [key1, key2, bigObjectKeys[0]]) {
+                expect(checkedKeys).toContain(`HEAD /${fakeSproxyd.alias}/${key}`);
+            }
+        });
+
+        it('should exit with 109 when only finding malformed metadata', async () => {
+            const bucket = await setupBucket({
+                invalid: '{"content-length":1 "location":[]}',
+                regular: objectMD(newSproxydKeys(1)),
+            });
+
+            const { status, exitCode } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(109);
+            expect(status).toMatchObject({
+                objectsScanned: 2,
+                objectsWithTruncatedMetadata: 0,
+                objectsWithMalformedMetadata: 1,
+            });
         });
 
         it('should detect objects with broken locations', async () => {
