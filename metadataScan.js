@@ -121,6 +121,12 @@ const SCAN_ISSUES = [
         description: 'objects with a master key of a null version and a null key',
     },
     {
+        counter: 'objectsWithNonVersionedMasterAndVersions',
+        logField: 'haveNonVersionedMasterAndVersions',
+        exitCode: 116,
+        description: 'objects with a non-versioned master key and versioned keys',
+    },
+    {
         counter: 'objectsWithDupVersionIds',
         logField: 'haveDupVersionIds',
         exitCode: 107,
@@ -169,6 +175,7 @@ that:
    and master keys of null versions are of the latest version
 8. master keys of null versions have no null key, as an object has at
    most one null version
+9. master keys with no "versionId" have no versioned key nor null key
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
 (1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
@@ -853,6 +860,9 @@ function reportMasterWithoutVersion(ctx, objectUrl, pendingMaster) {
  * - the master key of a null version followed by a null key is
  *   reported, as an object has at most one null version
  *
+ * - a non-versioned master key followed by a versioned key or a null
+ *   key is reported
+ *
  * Called on each listed key, before parsing its metadata, and at the
  * end of the bucket.
  *
@@ -873,7 +883,11 @@ function checkPendingMaster(ctx, bucket, nextKey) {
         return;
     }
     if (pendingMaster.versionId === undefined) {
-        // nothing to check for a non-versioned master key
+        ctx.log.error('object non-versioned master key with versioned keys found', {
+            objectUrl,
+            versionedKeyUrl: getObjectURL(bucket, nextKey),
+        });
+        ctx.status.objectsWithNonVersionedMasterAndVersions += 1;
         ctx.bucketState.pendingMaster = null;
         return;
     }
@@ -1525,7 +1539,7 @@ if (require.main === module) {
             // is logged before exiting
             abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
             // shell convention, to tell an interrupted scan from a
-            // completed one (0 or 101-115) and from a failed one (1)
+            // completed one (0 or 101-116) and from a failed one (1)
             process.exit(128 + os.constants.signals[signal]);
         });
     }
