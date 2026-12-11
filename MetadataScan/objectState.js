@@ -80,10 +80,20 @@ function findObjectIssues(bucket, state) {
             data: { objectUrl, versionedKeyUrl: getObjectURL(bucket, objectKey, firstVersionId) },
         });
     }
-    if (!masterInfo || masterInfo.isPHD || masterInfo.versionId === undefined) {
+    if (!masterInfo || masterInfo.isPHD) {
         return issues;
     }
     const { versionId, isNull } = masterInfo;
+    if (versionId === undefined) {
+        if (firstVersionId) {
+            issues.push({
+                counter: 'objectsWithNonVersionedMasterAndVersions',
+                message: 'object non-versioned master key with versioned keys found',
+                data: { objectUrl, versionedKeyUrl: getObjectURL(bucket, objectKey, firstVersionId) },
+            });
+        }
+        return issues;
+    }
     if (isNull && nullKey) {
         // an object has at most one null version
         issues.push({
