@@ -268,6 +268,9 @@ function createScanContext(config, log, stdin, signal) {
         sproxydAlias: undefined,
         // state of the bucket in progress, see createBucketState()
         bucketState: undefined,
+        // number of null versions found stored both in a master key
+        // and in a versioned key, only reported at the end of the scan
+        nullVersionsWithVersionedKey: 0,
         // helper to detect duplicate sproxyd keys
         findDuplicateSproxydKeys: undefined,
         // digests stream, to create block digests from a stream of key/value pairs
@@ -837,7 +840,19 @@ function fetchAndCheckObject(ctx, bucket, entry, cb) {
  * @return {undefined}
  */
 function checkObjectKeys(ctx, bucket, state) {
-    const { log, status } = ctx;
+    const { config, log, status } = ctx;
+    const { objectKey, masterInfo, hasMasterVersion } = state;
+    // the latest null version is normally only stored in the master
+    // key, reported at the end of the scan
+    if (masterInfo && masterInfo.isNull && !masterInfo.isPHD && hasMasterVersion) {
+        ctx.nullVersionsWithVersionedKey += 1;
+        if (config.verbose) {
+            log.warn('null version stored both in master and versioned key found', {
+                objectUrl: getObjectURL(bucket, objectKey),
+                versionedKeyUrl: getObjectURL(bucket, objectKey, masterInfo.versionId),
+            });
+        }
+    }
     for (const { counter, message, data } of findObjectIssues(bucket, state)) {
         log.error(message, data);
         status[counter] += 1;
@@ -1268,6 +1283,12 @@ function main(ctx, cb) {
                 });
                 logProgress(ctx, 'last status');
                 return cb(err);
+            }
+            if (ctx.nullVersionsWithVersionedKey > 0) {
+                ctx.log.warn('null versions stored both in master and versioned keys found', {
+                    count: ctx.nullVersionsWithVersionedKey,
+                    ...(config.verbose ? {} : { hint: 'run with --verbose to log each of them' }),
+                });
             }
             logProgress(ctx, 'completed scan');
             return cb(null, getExitCode(ctx.status));
