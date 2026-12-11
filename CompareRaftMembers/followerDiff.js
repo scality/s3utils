@@ -182,6 +182,21 @@ if (EXCLUDE_FROM_CSEQS) {
         .pipe(DIFF_OUTPUT_STREAM);
 }
 
+// end each scan pipeline with its own writer to the shared sink: a
+// pipeline ending at the sink itself would end it, or with { end: false },
+// leave listeners attached to it after each scan
+function diffStreamsSinkWriter() {
+    return new stream.Writable({
+        objectMode: true,
+        write(data, encoding, callback) {
+            if (diffStreamsSink.write(data)) {
+                return callback();
+            }
+            return diffStreamsSink.once('drain', () => callback());
+        },
+    });
+}
+
 let digestsDb;
 if (LISTING_DIGESTS_INPUT_DIR) {
     digestsDb = new ClassicLevel(LISTING_DIGESTS_INPUT_DIR, { createIfMissing: false });
@@ -197,38 +212,26 @@ function openDb(dbPath, cb) {
 }
 
 function streamDbDiff(db, dbPath, cb) {
-    const dbRawStream = levelReadStream(db);
     const dbListStream = new DBListStream({ dbName: path.basename(dbPath) });
     const diffStream = new DiffStream({
         bucketdHost: BUCKETD_HOST,
         bucketdPort: BUCKETD_PORT,
         digestsDb,
     });
-
-    dbRawStream
-        .pipe(dbListStream)
-        .pipe(diffStream);
-    dbListStream
-        .on('data', () => {
-            status.keysScanned += 1;
-        });
-    diffStream
-        .on('data', data => {
-            if (!diffStreamsSink.write(data)) {
-                diffStream.pause();
-                diffStreamsSink.once('drain', () => {
-                    diffStream.resume();
-                });
-            }
-        })
-        .on('end', () => {
+    dbListStream.on('data', () => {
+        status.keysScanned += 1;
+    });
+    // on error, pipeline() destroys all streams and waits for them to close
+    // before calling back, so that the caller does not close the database
+    // while it is still being read
+    stream.pipeline(levelReadStream(db), dbListStream, diffStream, diffStreamsSinkWriter(), err => {
+        if (err) {
+            log.error('error during scan of database', { dbPath, error: err.message });
+        } else {
             log.info('completed scan of database', { dbPath });
-            cb();
-        })
-        .on('error', err => {
-            log.error('error from diff stream', { dbPath, error: err.message });
-            cb(err);
-        });
+        }
+        cb(err);
+    });
 }
 
 function scanDb(dbPath, cb) {
