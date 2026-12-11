@@ -514,7 +514,8 @@ Options:
   --workers <number>, WORKERS=<number>
       concurrency value for sproxyd requests (default: 100)
   --[no-]verbose, VERBOSE=<bool>
-      more verbose output (shows one line for every sproxyd key)
+      more verbose output (shows one line for every sproxyd key, and for every
+      null version stored both in master and versioned keys)
   --log-progress-interval <number>, LOG_PROGRESS_INTERVAL=<number>
       interval in seconds between progress update log lines (default: 10)
   --listing-limit <number>, LISTING_LIMIT=<number>
@@ -715,6 +716,37 @@ Logged fields:
 - **bucket**: bucket name
 
 - **vFormat**: versioning key format of the bucket, e.g. `v1`
+
+```
+null versions stored both in master and versioned keys found
+```
+
+This message is reported once at the end of a completed scan, if the
+latest version of some objects is a null version (`isNull` attribute
+in their master key), also stored in a versioned key of the same
+version ID. Some older releases created such entries: they use extra
+space but are not known to cause issues.
+
+Logged fields:
+
+- **count**: number of such null versions found
+
+- **hint**: without `--verbose`, tells that `--verbose` logs each of
+  them, see below
+
+```
+null version stored both in master and versioned key found
+```
+
+With `--verbose`, this message is reported for each null version
+counted in the message above.
+
+Logged fields:
+
+- **objectUrl**: URL of the master key: `s3://bucket/object`
+
+- **versionedKeyUrl**: URL of the versioned key of the same version
+  ID: `s3://bucket/object%00UrlEncodedVersionId`
 
 ### Issue reports
 

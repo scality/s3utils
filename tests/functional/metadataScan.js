@@ -978,6 +978,58 @@ describe('metadataScan', () => {
             }
         });
 
+        it('should count null versions stored both in master and versioned keys', async () => {
+            const keys = newSproxydKeys(5);
+            const bucket = await setupBucket(
+                {
+                    // counted
+                    'null-dup1': objectMD([keys[0]], { versionId: 'v1', isNull: true }),
+                    'null-dup1\0v1': objectMD([keys[0]], { versionId: 'v1', isNull: true }),
+                    'null-dup2': objectMD([keys[1]], { versionId: 'v1', isNull: true }),
+                    'null-dup2\0v1': objectMD([keys[1]], { versionId: 'v1', isNull: true }),
+                    // not counted: no versioned key, or only of an older
+                    // version that is not null
+                    'null-only': objectMD([keys[2]], { versionId: 'v1', isNull: true }),
+                    'null-and-older-version': objectMD([keys[3]], { versionId: 'v1', isNull: true }),
+                    'null-and-older-version\0v2': objectMD([keys[4]], { versionId: 'v2' }),
+                },
+                { vFormat: 'v0' },
+            );
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            // not an issue
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({
+                objectsWithMasterWithoutVersion: 0,
+                objectsWithMasterNotLatest: 0,
+            });
+            expect(findLogs(logs, 'null versions stored both in master and versioned keys found')).toEqual([
+                {
+                    level: 'warn',
+                    message: 'null versions stored both in master and versioned keys found',
+                    data: { count: 2, hint: 'run with --verbose to log each of them' },
+                },
+            ]);
+            expect(findLogs(logs, 'null version stored both in master and versioned key found')).toEqual([]);
+
+            // each of them is logged in verbose mode
+            const verboseScan = await runScan(['--buckets', bucket, '--verbose']);
+            expect(
+                findLogs(verboseScan.logs, 'null version stored both in master and versioned key found').map(
+                    entry => entry.data,
+                ),
+            ).toEqual([
+                { objectUrl: `s3://${bucket}/null-dup1`, versionedKeyUrl: `s3://${bucket}/null-dup1%00v1` },
+                { objectUrl: `s3://${bucket}/null-dup2`, versionedKeyUrl: `s3://${bucket}/null-dup2%00v1` },
+            ]);
+            expect(
+                findLogs(verboseScan.logs, 'null versions stored both in master and versioned keys found').map(
+                    entry => entry.data,
+                ),
+            ).toEqual([{ count: 2 }]);
+        });
+
         it('should only scan MPU objects with --mpu-only', async () => {
             const [key1, key2, key3] = newSproxydKeys(3);
             const bucket = await setupBucket({
