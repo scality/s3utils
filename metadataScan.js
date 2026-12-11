@@ -109,6 +109,12 @@ const SCAN_ISSUES = [
         description: 'objects with a master key but no versioned key of its version',
     },
     {
+        counter: 'objectsWithMasterNotLatest',
+        logField: 'haveMasterNotLatest',
+        exitCode: 114,
+        description: 'objects with a master key not of their latest version',
+    },
+    {
         counter: 'objectsWithDupVersionIds',
         logField: 'haveDupVersionIds',
         exitCode: 107,
@@ -153,7 +159,8 @@ that:
    "isNull", e.g. {"versionId":"99999999999999999999RG001  ","isNull":true}
 6. objects with versioned keys have a master key
 7. master keys of versions that are not null versions have a versioned
-   key of their version ID
+   key of their version ID, which is the latest version of the object,
+   and master keys of null versions are of the latest version
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
 (1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
@@ -301,8 +308,9 @@ function createBucketState(keyMarker) {
         // checkMasterListedFirst(). When resuming from a key, the keys
         // listed next may be versioned keys of the same object.
         lastObjectKey: keyMarker ? getObjectKey(keyMarker) : undefined,
-        // master key waiting for its versioned key, as
-        // { key, versionId, isNull }, see checkPendingMaster()
+        // master key waiting for its versioned key, as { key,
+        // versionId, isNull, firstVersionListed }, see
+        // checkPendingMaster()
         pendingMaster: null,
         // used to skip versions that have already been processed as master key
         lastMasterKey: undefined,
@@ -822,9 +830,13 @@ function reportMasterWithoutVersion(ctx, objectUrl, pendingMaster) {
 /**
  * Check the versioned keys listed after the master key waiting for
  * them, if any, as versioned keys are listed from the most recent
- * version, i.e. from the smallest version ID: if no versioned key of
- * its version ID is listed, the master key of a version that is not a
- * null version is without versioned key
+ * version, i.e. from the smallest version ID:
+ *
+ * - if the first versioned key listed is of a more recent version
+ *   than the master key, the master key is not of the latest version
+ *
+ * - if no versioned key of its version ID is listed, the master key of
+ *   a version that is not a null version is without versioned key
  *
  * Called on each listed key, before parsing its metadata, and at the
  * end of the bucket.
@@ -851,6 +863,22 @@ function checkPendingMaster(ctx, bucket, nextKey) {
         return;
     }
     const versionId = nextKey.slice(pendingMaster.key.length + 1);
+    if (versionId === '') {
+        // the null key "key\0" of a null version not stored in the
+        // master key, listed before the other versioned keys
+        return;
+    }
+    if (!pendingMaster.firstVersionListed) {
+        pendingMaster.firstVersionListed = true;
+        if (versionId < pendingMaster.versionId) {
+            ctx.log.error('object master key not of the latest version found', {
+                objectUrl,
+                versionId: pendingMaster.versionId,
+                latestVersionedKeyUrl: getObjectURL(bucket, nextKey),
+            });
+            ctx.status.objectsWithMasterNotLatest += 1;
+        }
+    }
     if (versionId === pendingMaster.versionId) {
         ctx.bucketState.pendingMaster = null;
     } else if (versionId > pendingMaster.versionId) {
@@ -1457,7 +1485,7 @@ if (require.main === module) {
             // is logged before exiting
             abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
             // shell convention, to tell an interrupted scan from a
-            // completed one (0 or 101-113) and from a failed one (1)
+            // completed one (0 or 101-114) and from a failed one (1)
             process.exit(128 + os.constants.signals[signal]);
         });
     }
