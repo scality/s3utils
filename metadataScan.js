@@ -115,6 +115,12 @@ const SCAN_ISSUES = [
         description: 'objects with a master key not of their latest version',
     },
     {
+        counter: 'objectsWithNullMasterAndNullKey',
+        logField: 'haveNullMasterAndNullKey',
+        exitCode: 115,
+        description: 'objects with a master key of a null version and a null key',
+    },
+    {
         counter: 'objectsWithDupVersionIds',
         logField: 'haveDupVersionIds',
         exitCode: 107,
@@ -161,6 +167,8 @@ that:
 7. master keys of versions that are not null versions have a versioned
    key of their version ID, which is the latest version of the object,
    and master keys of null versions are of the latest version
+8. master keys of null versions have no null key, as an object has at
+   most one null version
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
 (1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
@@ -842,6 +850,9 @@ function reportMasterWithoutVersion(ctx, objectUrl, pendingMaster) {
  *   a version that is not a null version is without versioned key,
  *   while the one of a null version is counted if it has one
  *
+ * - the master key of a null version followed by a null key is
+ *   reported, as an object has at most one null version
+ *
  * Called on each listed key, before parsing its metadata, and at the
  * end of the bucket.
  *
@@ -870,6 +881,14 @@ function checkPendingMaster(ctx, bucket, nextKey) {
     if (versionId === '') {
         // the null key "key\0" of a null version not stored in the
         // master key, listed before the other versioned keys
+        if (pendingMaster.isNull) {
+            ctx.log.error('object null master key with a null key found', {
+                objectUrl,
+                versionId: pendingMaster.versionId,
+                nullKeyUrl: getObjectURL(bucket, nextKey),
+            });
+            ctx.status.objectsWithNullMasterAndNullKey += 1;
+        }
         return;
     }
     if (!pendingMaster.firstVersionListed) {
@@ -1506,7 +1525,7 @@ if (require.main === module) {
             // is logged before exiting
             abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
             // shell convention, to tell an interrupted scan from a
-            // completed one (0 or 101-114) and from a failed one (1)
+            // completed one (0 or 101-115) and from a failed one (1)
             process.exit(128 + os.constants.signals[signal]);
         });
     }

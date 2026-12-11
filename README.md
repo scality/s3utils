@@ -447,6 +447,8 @@ that:
 7. master keys of versions that are not null versions have a versioned
    key of their version ID, which is the latest version of the object,
    and master keys of null versions are of the latest version
+8. master keys of null versions have no null key, as an object has at
+   most one null version
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
 (1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
@@ -564,6 +566,8 @@ log line gives all the counters.
       found objects with a master key but no versioned key of its version
   114
       found objects with a master key not of their latest version
+  115
+      found objects with a master key of a null version and a null key
   107
       found objects with a duplicate "versionId" metadata field
   110
@@ -677,6 +681,9 @@ Logged fields:
 * **haveMasterNotLatest**: number of objects found with a master key
   not of their latest version, i.e. whose first versioned key is of a
   more recent version
+
+* **haveNullMasterAndNullKey**: number of objects found with a master
+  key of a null version and a null key
 
 * **haveDupVersionIds**: number of objects found with a duplicate
   "versionId" field in their master metadata
@@ -1092,6 +1099,25 @@ Logged fields:
 
 - **latestVersionedKeyUrl**: URL of the first versioned key listed,
   of the latest version: `s3://bucket/object%00UrlEncodedVersionId`
+
+```
+object null master key with a null key found
+```
+
+This message is reported when the master key of a null version
+(`isNull` attribute) is followed by a null key (`object%00`), where a
+null version not stored in the master key is stored. As an object has
+at most one null version, they either are two different null versions,
+or the null key duplicates the master key. The object is otherwise
+scanned normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the master key: `s3://bucket/object`
+
+- **versionId**: version ID of the master key
+
+- **nullKeyUrl**: URL of the null key: `s3://bucket/object%00`
 
 # Compare follower's databases against leader view
 
