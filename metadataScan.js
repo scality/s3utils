@@ -13,7 +13,7 @@ const getObjectURL = require('./MetadataScan/getObjectURL');
 const getBucketdURL = require('./MetadataScan/getBucketdURL');
 const FindDuplicateSproxydKeys = require('./MetadataScan/FindDuplicateSproxydKeys');
 const validateLocations = require('./MetadataScan/validateLocations');
-const { parseMetadata, hasTrailingWhitespace } = require('./MetadataScan/parseMetadata');
+const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = require('./MetadataScan/parseMetadata');
 const AbortedError = require('./MetadataScan/AbortedError');
 const httpRequest = require('./MetadataScan/httpRequest');
 const getJSON = require('./MetadataScan/getJSON');
@@ -78,10 +78,16 @@ const SCAN_ISSUES = [
         description: 'objects with empty metadata',
     },
     {
+        counter: 'objectsWithInfiniteVersionIdStub',
+        logField: 'haveInfiniteVersionIdStub',
+        exitCode: 111,
+        description: 'objects with metadata holding only an "infinite" version ID and "isNull"',
+    },
+    {
         counter: 'objectsWithBrokenMetadata',
         logField: 'haveBrokenMetadata',
         exitCode: 105,
-        description: 'objects with broken metadata (invalid location array)',
+        description: 'objects with broken metadata (missing or invalid content-length, or invalid location array)',
     },
     {
         counter: 'objectsWithDupVersionIds',
@@ -124,9 +130,11 @@ that:
    that is truncated (valid JSON up to its end)
 4. object metadata has no whitespace after the JSON object, as can be
    added by a manual edit of the metadata
+5. object metadata does not only hold an "infinite" version ID and
+   "isNull", e.g. {"versionId":"99999999999999999999RG001  ","isNull":true}
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2) or S3C-11340 (3).
+(1), S3C-5987 (2), S3C-11340 (3) or S3C-9356 (5).
 
 With --check-missing-sproxyd-keys, it also verifies that all sproxyd
 keys referenced by objects exist on the RING, which can help to
@@ -460,21 +468,94 @@ function reportTrailingWhitespace(ctx, objectUrl, value) {
 }
 
 /**
+ * Replace the parsed version ID of a master key whose metadata has
+ * more than one "versionId" field, which is the last one, with the
+ * first one, assumed legit, to allow correct skipping of version keys
+ *
+ * @param {string} value - metadata blob
+ * @param {object} md - parsed metadata, updated with the first
+ * version ID if there are several
+ * @return {string[]} - version IDs found in the metadata blob
+ */
+function keepFirstVersionId(value, md) {
+    const versionIds = Array.from(value.matchAll(/"versionId":"([^"]*)"/g), match => match[1]);
+    if (versionIds.length > 1) {
+        // eslint-disable-next-line no-param-reassign
+        md.versionId = versionIds[0];
+    }
+    return versionIds;
+}
+
+/**
+ * Report a master key whose metadata has more than one "versionId"
+ * field, if it does, and keep the first one, see keepFirstVersionId():
+ * the object is otherwise scanned normally
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {string} key - master key
+ * @param {string} value - metadata blob
+ * @param {object} md - parsed metadata, updated with the first
+ * version ID if there are several
+ * @return {undefined}
+ */
+function reportDupVersionIds(ctx, bucket, key, value, md) {
+    const versionIds = keepFirstVersionId(value, md);
+    if (versionIds.length > 1) {
+        ctx.log.error('object master metadata with duplicate "versionId" field found', {
+            objectUrl: getObjectURL(bucket, key),
+            firstVersionId: versionIds[0],
+            versionedKeyUrl: getObjectURL(bucket, `${key}\0${versionIds[0]}`),
+        });
+        ctx.status.objectsWithDupVersionIds += 1;
+    }
+}
+
+/**
  * Run the sanity checks that apply to the metadata of any stored
  * entry, reporting the issues found
  *
  * Called on each stored entry, including versioned keys otherwise
  * skipped as already processed with their master key, as each may
- * have been edited.
+ * have been edited. Listing entries whose location may have been
+ * trimmed are checked from their fetched metadata instead, unless
+ * skipped.
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
  * @param {string} key - object key, may be a versioned key
  * @param {string} value - metadata blob, a valid JSON object
- * @return {undefined}
+ * @param {object} md - parsed metadata, as returned by parseMetadata(),
+ * updated with the first version ID of a master key if there are several
+ * @return {boolean} - true if the object version is to be checked
+ * further, false if it was reported and counted as scanned. For a
+ * master key, the version ID cannot then be known: its versioned key,
+ * if any, is scanned on its own
  */
-function checkMetadata(ctx, bucket, key, value) {
-    reportTrailingWhitespace(ctx, getObjectURL(bucket, key), value);
+function checkMetadata(ctx, bucket, key, value, md) {
+    const objectUrl = getObjectURL(bucket, key);
+    reportTrailingWhitespace(ctx, objectUrl, value);
+    if (value === '{}') {
+        ctx.log.error('object with empty metadata found', {
+            objectUrl,
+        });
+        ctx.status.objectsScanned += 1;
+        ctx.status.objectsWithEmptyMetadata += 1;
+        return false;
+    }
+    if (isInfiniteVersionIdStub(md)) {
+        ctx.log.error('object with only an infinite version ID and isNull in metadata found', {
+            objectUrl,
+            versionId: md.versionId,
+        });
+        ctx.status.objectsScanned += 1;
+        ctx.status.objectsWithInfiniteVersionIdStub += 1;
+        return false;
+    }
+    if (!key.includes('\0')) {
+        reportDupVersionIds(ctx, bucket, key, value, md);
+    }
+    return true;
 }
 
 function checkSproxydKeys(ctx, objectUrl, locations, cb) {
@@ -588,6 +669,63 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
 }
 
 /**
+ * Tell how the data of an object version is to be checked, counting
+ * objects whose locations are not to be checked, and reporting a
+ * missing or invalid "content-length" as broken metadata
+ *
+ * @param {object} ctx - scan context
+ * @param {string} objectUrl - URL of the object version
+ * @param {object} md - parsed metadata, as returned by parseMetadata()
+ * @return {string} - one of:
+ * - "skip": not to be checked, i.e. a Place Holder Delete (PHD), not
+ *   counted, a non-MPU object with --mpu-only, counted as skipped, or
+ *   an object with a missing or invalid "content-length", counted as
+ *   scanned with broken metadata
+ * - "empty": empty object, counted as scanned
+ * - "locations": its locations are to be checked
+ */
+function getDataCheck(ctx, objectUrl, md) {
+    if (md.isPHD) {
+        return 'skip';
+    }
+    const isNotMPU = md['content-md5'] && md['content-md5'].indexOf('-') === -1;
+    if (ctx.config.mpuOnly && isNotMPU) {
+        ctx.status.objectsSkipped += 1;
+        return 'skip';
+    }
+    const contentLength = md['content-length'];
+    if (!Number.isInteger(contentLength) || contentLength < 0) {
+        ctx.log.error(
+            contentLength === undefined
+                ? 'object with missing content-length found'
+                : 'object with invalid content-length found',
+            { objectUrl, contentLength },
+        );
+        ctx.status.objectsScanned += 1;
+        ctx.status.objectsWithBrokenMetadata += 1;
+        return 'skip';
+    }
+    if (contentLength === 0) {
+        ctx.status.objectsScanned += 1;
+        return 'empty';
+    }
+    return 'locations';
+}
+
+/**
+ * Tell whether the location of an object version may have been
+ * trimmed from its listing entry, as bucketd does for big metadata,
+ * e.g. of MPUs with many parts
+ *
+ * @param {object} md - parsed metadata of the listing entry
+ * @return {boolean} - true if its full metadata is to be fetched
+ */
+function mayHaveTrimmedLocation(md) {
+    const contentLength = md['content-length'];
+    return !md.location && !md.isPHD && Number.isInteger(contentLength) && contentLength > 0;
+}
+
+/**
  * Fetch the metadata of an object from bucketd and check it
  *
  * @param {object} ctx - scan context
@@ -595,7 +733,8 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
  * @param {string} itemKey - object key, may be a versioned key
  * @param {function} cb - callback(err, locations): err is only an
  * AbortedError; locations is the locations array of the object, unset
- * if its metadata could not be fetched or is invalid
+ * if its metadata could not be fetched or is invalid, or if its
+ * locations are not to be checked, see getDataCheck()
  * @return {undefined}
  */
 function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
@@ -618,8 +757,11 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
             reportMetadataParseError(ctx, objectUrl, value, parseResult);
             return cb();
         }
-        checkMetadata(ctx, bucket, itemKey, value);
-        const locations = parseResult.md.location;
+        const { md } = parseResult;
+        if (!checkMetadata(ctx, bucket, itemKey, value, md) || getDataCheck(ctx, objectUrl, md) !== 'locations') {
+            return cb();
+        }
+        const locations = md.location;
         return checkSproxydKeys(ctx, objectUrl, locations, checkErr => {
             if (checkErr) {
                 return cb(checkErr);
@@ -665,29 +807,21 @@ function listBucketIter(ctx, bucket, cb) {
                     return itemDone();
                 }
                 const { md } = parseResult;
-                checkMetadata(ctx, bucket, item.key, item.value);
+                // listing entries whose location may have been trimmed
+                // are checked from their fetched metadata, so that
+                // issues are reported once. Their version ID is still
+                // used to skip versioned keys, as fetching is
+                // asynchronous.
+                const fetchFullMetadata = mayHaveTrimmedLocation(md);
+                if (!fetchFullMetadata && !checkMetadata(ctx, bucket, item.key, item.value, md)) {
+                    ctx.findDuplicateSproxydKeys.skipVersion();
+                    return itemDone();
+                }
                 if (vidSepPos === -1) {
-                    const reVersionIds = /"versionId":"([^"]*)"/g;
-                    const versionIds = [];
-                    while (true) {
-                        const reVersionIdMatch = reVersionIds.exec(item.value);
-                        if (!reVersionIdMatch) {
-                            break;
-                        }
-                        versionIds.push(reVersionIdMatch[1]);
-                    }
-                    if (versionIds.length > 1) {
-                        const versionedKey = `${item.key}\0${versionIds[0]}`;
-                        const versionedKeyUrl = getObjectURL(bucket, versionedKey);
-                        log.error('object master metadata with duplicate "versionId" field found', {
-                            objectUrl,
-                            firstVersionId: versionIds[0],
-                            versionedKeyUrl,
-                        });
-                        status.objectsWithDupVersionIds += 1;
-                        // replace with the (assumed legit) first version
-                        // ID to allow correct skipping of version keys
-                        md.versionId = versionIds[0];
+                    if (fetchFullMetadata) {
+                        // duplicate "versionId" fields are reported from
+                        // the fetched metadata
+                        keepFirstVersionId(item.value, md);
                     }
                     ctx.lastMasterKey = item.key;
                     ctx.lastMasterVersionId = md.versionId;
@@ -704,72 +838,44 @@ function listBucketIter(ctx, bucket, cb) {
                     }
                 }
 
-                if (item.value === '{}') {
-                    log.error('object with empty metadata found', {
-                        objectUrl,
+                if (fetchFullMetadata) {
+                    return fetchAndCheckObject(ctx, bucket, item.key, (checkErr, location) => {
+                        if (checkErr) {
+                            return itemDone(checkErr);
+                        }
+                        if (location && digestsStream) {
+                            // thanks to preservation of JS object attribute
+                            // order, we can attach the locations array and
+                            // reconstruct the metadata blob to match what is
+                            // stored in the DB on disk. This is needed for
+                            // the block digests to have a chance to match.
+                            const fullMdBlob = JSON.stringify(Object.assign(md, { location }));
+                            return itemDone(null, { key: digestKey, value: fullMdBlob });
+                        }
+                        // if there was an error fetching locations, just ignore the entry
+                        return itemDone();
                     });
-                    status.objectsScanned += 1;
-                    status.objectsWithEmptyMetadata += 1;
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    return itemDone();
                 }
 
-                if (md.isPHD) {
-                    // object is a Place Holder Delete (PHD)
+                switch (getDataCheck(ctx, objectUrl, md)) {
+                case 'skip':
                     ctx.findDuplicateSproxydKeys.skipVersion();
                     return itemDone();
-                }
-
-                const isNotMPU = md['content-md5'] && md['content-md5'].indexOf('-') === -1;
-
-                if (config.mpuOnly && isNotMPU) {
-                    // not an MPU object
-                    status.objectsSkipped += 1;
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    return itemDone();
-                }
-
-                if (md['content-length'] === 0) {
-                    // empty object
-                    status.objectsScanned += 1;
+                case 'empty':
                     ctx.findDuplicateSproxydKeys.skipVersion();
                     // empty objects should be included in the digest,
                     // hence returning their metadata to the map results
                     return itemDone(null, { key: digestKey, value: item.value });
+                default:
+                    // "locations": checked below
+                    break;
                 }
 
-                // big MPUs may not have their location in the listing
-                // result, we need to fetch the locations array from
-                // bucketd explicitly in this case
-                if (md.location) {
-                    return checkSproxydKeys(ctx, objectUrl, md.location, checkErr => {
-                        if (checkErr) {
-                            return itemDone(checkErr);
-                        }
-                        return itemDone(null, { key: digestKey, value: item.value });
-                    });
-                }
-                // Trailing whitespace is reported once: bucketd trims
-                // the location of big metadata from listing entries
-                // and re-serializes them without trailing whitespace,
-                // so it is only found in the fetched metadata. It is
-                // reported twice only for small metadata without
-                // location, already reported as broken metadata.
-                return fetchAndCheckObject(ctx, bucket, item.key, (checkErr, location) => {
+                return checkSproxydKeys(ctx, objectUrl, md.location, checkErr => {
                     if (checkErr) {
                         return itemDone(checkErr);
                     }
-                    if (location && digestsStream) {
-                        // thanks to preservation of JS object attribute
-                        // order, we can attach the locations array and
-                        // reconstruct the metadata blob to match what is
-                        // stored in the DB on disk. This is needed for
-                        // the block digests to have a chance to match.
-                        const fullMdBlob = JSON.stringify(Object.assign(md, { location }));
-                        return itemDone(null, { key: digestKey, value: fullMdBlob });
-                    }
-                    // if there was an error fetching locations, just ignore the entry
-                    return itemDone();
+                    return itemDone(null, { key: digestKey, value: item.value });
                 });
             },
             (itemsErr, items) => {
@@ -1116,7 +1222,7 @@ if (require.main === module) {
             // is logged before exiting
             abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
             // shell convention, to tell an interrupted scan from a
-            // completed one (0 or 101-110) and from a failed one (1)
+            // completed one (0 or 101-111) and from a failed one (1)
             process.exit(128 + os.constants.signals[signal]);
         });
     }

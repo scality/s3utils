@@ -441,9 +441,11 @@ that:
    that is truncated (valid JSON up to its end)
 4. object metadata has no whitespace after the JSON object, as can be
    added by a manual edit of the metadata
+5. object metadata does not only hold an "infinite" version ID and
+   "isNull", e.g. `{"versionId":"99999999999999999999RG001  ","isNull":true}`
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2) or S3C-11340 (3).
+(1), S3C-5987 (2), S3C-11340 (3) or S3C-9356 (5).
 
 With `--check-missing-sproxyd-keys` (or `CHECK_MISSING_SPROXYD_KEYS=1`),
 it also verifies that all sproxyd keys referenced by objects exist on
@@ -541,8 +543,10 @@ log line gives all the counters.
       found objects sharing sproxyd keys with other objects
   104
       found objects with empty metadata
+  111
+      found objects with metadata holding only an "infinite" version ID and "isNull"
   105
-      found objects with broken metadata (invalid location array)
+      found objects with broken metadata (missing or invalid content-length, or invalid location array)
   107
       found objects with a duplicate "versionId" metadata field
   110
@@ -638,8 +642,13 @@ Logged fields:
 * **haveEmptyMetadata**: number of objects found with an empty metadata
     blob i.e. `{}`
 
-* **haveBrokenMetadata**: number of object versions found with an
-  invalid location array
+* **haveInfiniteVersionIdStub**: number of object versions found with
+  a metadata blob only holding an "infinite" version ID and
+  `"isNull": true`
+
+* **haveBrokenMetadata**: number of object versions found with a
+  missing or invalid "content-length" (not a non-negative integer),
+  or with an invalid location array
 
 * **haveDupVersionIds**: number of objects found with a duplicate
   "versionId" field in their master metadata
@@ -713,6 +722,40 @@ than 404 or 422 for an sproxyd key (e.g. 500). It may be transient,
 and is counted in **errors**.
 
 Logged fields: same as for "sproxyd check reported unreadable key".
+
+```
+sproxyd check error
+```
+
+This message is reported when an sproxyd key could not be checked
+because of a connection error to sproxyd. It may be transient, and is
+counted in **errors**.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+- **sproxydKey**: sproxyd key that could not be checked
+
+- **error**: error, as `{ "message": "..." }`
+
+```
+error fetching object locations array
+```
+
+This message is reported when the metadata of an object version could
+not be fetched from bucketd: for objects read from stdin, or for
+objects whose locations are not in the listing result (big MPUs). It
+may be transient, and is counted in **errors**. It is also reported
+for objects read from stdin that do not exist.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+- **error**: error, as `{ "message": "..." }`
 
 ```
 object with truncated metadata found
@@ -837,6 +880,89 @@ jq -r "${JQ_SCRIPT}" verifyBucketSproxydKeys.log | while read url; do
 done
 ```
 
+```
+object with only an infinite version ID and isNull in metadata found
+```
+
+This message is reported when the metadata blob of an object version
+only holds an "infinite" version ID and `"isNull": true`, e.g.
+`{"versionId":"99999999999999999999RG001  ","isNull":true}`. Such
+entries are left by an unidentified bug (S3C-9356), and do not
+describe an object.
+
+Such objects are not checked further. Each stored entry is reported,
+including a versioned key with the same content as its master key.
+Other versions of the same object are scanned normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+- **versionId**: the infinite version ID found in the metadata
+
+```
+object with missing content-length found
+```
+
+This message is reported when the metadata of an object version has
+no "content-length" attribute, Place Holder Deletes (PHDs) excepted.
+It is counted in **haveBrokenMetadata**, and its locations are not
+checked.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+```
+object with invalid content-length found
+```
+
+This message is reported when the "content-length" attribute of an
+object version is not a non-negative integer (e.g. a string). It is
+handled as a missing content-length.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+- **contentLength**: value of the "content-length" attribute
+
+```
+object with non-zero content-length has invalid or empty location data
+```
+
+This message is reported when an object version with a non-zero
+"content-length" has a location attribute that is not an array, or an
+empty array. It is counted in **haveBrokenMetadata**.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected object version:
+  `s3://bucket/object[%00UrlEncodedVersionId]`
+
+- **locations**: value of the location attribute, if any
+
+- **locationType**: JavaScript type of the location attribute
+
+```
+object master metadata with duplicate "versionId" field found
+```
+
+This message is reported when the metadata of a master key has more
+than one "versionId" field. The first one is assumed to be the version
+ID of the master key, and the object is otherwise scanned normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the affected master key: `s3://bucket/object`
+
+- **firstVersionId**: first version ID found in the metadata
+
+- **versionedKeyUrl**: URL of the versioned key matching the first
+  version ID: `s3://bucket/object%00UrlEncodedVersionId`
 
 # Compare follower's databases against leader view
 
