@@ -83,13 +83,14 @@ const SCAN_ISSUES = [
     },
 ];
 
-// usage text documenting the exit codes, in order of precedence for
-// the codes of a completed scan, generated from SCAN_ISSUES
+// usage text documenting the exit codes in order of precedence: a
+// failed or interrupted scan exits with its own code even if it found
+// issues, the codes of a completed scan are generated from SCAN_ISSUES
 const EXIT_CODES_USAGE = [
     '  0\n      scan completed, no issue found',
     '  1\n      scan failed',
-    ...SCAN_ISSUES.map(({ exitCode, description }) => `  ${exitCode}\n      found ${description}`),
     '  128 + signal number (e.g. 130 for SIGINT, 143 for SIGTERM)\n      scan interrupted, not complete',
+    ...SCAN_ISSUES.map(({ exitCode, description }) => `  ${exitCode}\n      found ${description}`),
 ].join('\n');
 
 const USAGE = `
@@ -129,9 +130,10 @@ ${OPTIONS_USAGE}
 
 Exit codes:
 
-When the scan completes and finds several kinds of issues, the exit
-code is the first one listed below that applies. The "completed scan"
-log line gives all the counters.
+The exit code is the first one listed below that applies: a failed or
+interrupted scan exits with its own code even if it found issues
+before it stopped. The "completed scan" or "last status" log line
+gives all the counters.
 
 ${EXIT_CODES_USAGE}
 
