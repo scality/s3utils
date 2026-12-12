@@ -517,14 +517,17 @@ Options:
 
 Exit codes:
 
-When the scan completes and finds several kinds of issues, the exit
-code is the first one listed below that applies. The "completed scan"
-log line gives all the counters.
+The exit code is the first one listed below that applies: a failed or
+interrupted scan exits with its own code even if it found issues
+before it stopped. The "completed scan" or "last status" log line
+gives all the counters.
 
   0
       scan completed, no issue found
   1
       scan failed
+  128 + signal number (e.g. 130 for SIGINT, 143 for SIGTERM)
+      scan interrupted, not complete
   101
       found objects with missing sproxyd keys
   106
@@ -539,8 +542,6 @@ log line gives all the counters.
       found objects with a duplicate "versionId" metadata field
   103
       found objects not fully checked because of errors
-  128 + signal number (e.g. 130 for SIGINT, 143 for SIGTERM)
-      scan interrupted, not complete
 
 Backward compatibility with the legacy script name:
   When invoked as "verifyBucketSproxydKeys.js", the check for missing
