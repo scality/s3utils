@@ -27,6 +27,72 @@ const { isHelpRequested } = require('./utils/parseOptions');
 // catch all cases.
 const DUPLICATE_KEYS_WINDOW_SIZE = 10000;
 
+/**
+ * Kinds of issues a scan can find, in order of precedence: when
+ * several kinds of issues are found, the exit code is the one of the
+ * first matching entry
+ *
+ * Each entry has:
+ * - counter: scan status counter of objects with this issue
+ * - logField: field reporting the counter in progress log lines
+ * - exitCode: exit code of a completed scan that found this issue
+ * - description: description of the issue for the usage text
+ */
+const SCAN_ISSUES = [
+    {
+        counter: 'objectsWithMissingKeys',
+        logField: 'haveMissingKeys',
+        exitCode: 101,
+        description: 'objects with missing sproxyd keys',
+    },
+    {
+        counter: 'objectsWithUnreadableKeys',
+        logField: 'haveUnreadableKeys',
+        exitCode: 106,
+        description: 'objects with sproxyd keys unreadable by the RING (HTTP 422)',
+    },
+    {
+        counter: 'objectsWithDupKeys',
+        logField: 'haveDupKeys',
+        exitCode: 102,
+        description: 'objects sharing sproxyd keys with other objects',
+    },
+    {
+        counter: 'objectsWithEmptyMetadata',
+        logField: 'haveEmptyMetadata',
+        exitCode: 104,
+        description: 'objects with empty metadata',
+    },
+    {
+        counter: 'objectsWithBrokenMetadata',
+        logField: 'haveBrokenMetadata',
+        exitCode: 105,
+        description: 'objects with broken metadata (invalid location array)',
+    },
+    {
+        counter: 'objectsWithDupVersionIds',
+        logField: 'haveDupVersionIds',
+        exitCode: 107,
+        description: 'objects with a duplicate "versionId" metadata field',
+    },
+    {
+        counter: 'objectsErrors',
+        logField: 'errors',
+        exitCode: 103,
+        description: 'objects not fully checked because of errors',
+    },
+];
+
+// usage text documenting the exit codes in order of precedence: a
+// failed or interrupted scan exits with its own code even if it found
+// issues, the codes of a completed scan are generated from SCAN_ISSUES
+const EXIT_CODES_USAGE = [
+    '  0\n      scan completed, no issue found',
+    '  1\n      scan failed',
+    '  128 + signal number (e.g. 130 for SIGINT, 143 for SIGTERM)\n      scan interrupted, not complete',
+    ...SCAN_ISSUES.map(({ exitCode, description }) => `  ${exitCode}\n      found ${description}`),
+].join('\n');
+
 const USAGE = `
 metadataScan.js
 
@@ -62,6 +128,15 @@ One of --buckets, --raft-sessions or --keys-from-stdin is mandatory.
 Options:
 ${OPTIONS_USAGE}
 
+Exit codes:
+
+The exit code is the first one listed below that applies: a failed or
+interrupted scan exits with its own code even if it found issues
+before it stopped. The "completed scan" or "last status" log line
+gives all the counters.
+
+${EXIT_CODES_USAGE}
+
 Backward compatibility with the legacy script name:
   When invoked as "verifyBucketSproxydKeys.js", the check for missing
   sproxyd keys is enabled by default, and can be disabled by setting the
@@ -92,24 +167,28 @@ class AbortedError extends Error {
 }
 
 /**
- * Create the status of a scan, with all counters set to zero
+ * Create the status of a scan, with all counters set to zero, except
+ * the counters of sproxyd key checks when they are disabled, which
+ * are left undefined so that they are not logged
  *
+ * @param {object} config - scan configuration, see getConfig()
  * @return {object} - scan status
  */
-function createScanStatus() {
-    return {
+function createScanStatus(config) {
+    const status = {
         objectsSkipped: 0,
         objectsScanned: 0,
-        objectsWithMissingKeys: 0,
-        objectsWithDupKeys: 0,
-        objectsWithEmptyMetadata: 0,
-        objectsWithDupVersionIds: 0,
-        objectsWithBrokenMetadata: 0,
-        objectsErrors: 0,
+        ...Object.fromEntries(SCAN_ISSUES.map(({ counter }) => [counter, 0])),
         bucketInProgress: null,
         KeyMarker: '',
         bucketsDeleted: 0,
     };
+    if (!config.checkMissingSproxydKeys) {
+        // only updated by sproxyd key checks
+        delete status.objectsWithMissingKeys;
+        delete status.objectsWithUnreadableKeys;
+    }
+    return status;
 }
 
 /**
@@ -134,7 +213,7 @@ function createScanContext(config, log, stdin, signal) {
         httpAgent,
         // options passed to httpRequest()
         requestOptions: { agent: httpAgent, signal },
-        status: createScanStatus(),
+        status: createScanStatus(config),
         remainingBuckets: config.buckets || [],
         sproxydAlias: undefined,
         // used to skip versions that have already been processed as master key
@@ -193,22 +272,18 @@ function setupFromUrl(ctx, fromUrl) {
 /**
  * Log the scan status counters and current position
  *
- * @param {object} ctx - scan context, only "log", "config" and
- * "status" attributes are used
+ * @param {object} ctx - scan context, only "log" and "status"
+ * attributes are used
  * @param {string} message - log message
  * @return {undefined}
  */
 function logProgress(ctx, message) {
-    const { log, config, status } = ctx;
+    const { log, status } = ctx;
     log.info(message, {
         skipped: status.objectsSkipped,
         scanned: status.objectsScanned,
-        haveMissingKeys: config.checkMissingSproxydKeys ? status.objectsWithMissingKeys : undefined,
-        haveDupKeys: status.objectsWithDupKeys,
-        haveEmptyMetadata: status.objectsWithEmptyMetadata,
-        haveDupVersionIds: status.objectsWithDupVersionIds,
-        haveBrokenMetadata: status.objectsWithBrokenMetadata,
-        errors: status.objectsErrors,
+        // counters left undefined are not logged
+        ...Object.fromEntries(SCAN_ISSUES.map(({ counter, logField }) => [logField, status[counter]])),
         url: getObjectURL(status.bucketInProgress, status.KeyMarker),
     });
 }
@@ -394,6 +469,7 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
 
     let keyError = false;
     let keyMissing = false;
+    let keyUnreadable = false;
     let dupKey = false;
 
     const onComplete = err => {
@@ -405,6 +481,9 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
         // an object can be counted in several counters
         if (keyMissing) {
             status.objectsWithMissingKeys += 1;
+        }
+        if (keyUnreadable) {
+            status.objectsWithUnreadableKeys += 1;
         }
         if (keyError) {
             status.objectsErrors += 1;
@@ -460,11 +539,23 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
                         sproxydKey: loc.key,
                     });
                     keyMissing = true;
+                } else if (res.statusCode === 422) {
+                    // the RING cannot process the existing key,
+                    // e.g. SCAL_RING_ECORRUPT: too few ARC parts left
+                    // to rebuild the data (possible ARC orphan)
+                    log.error('sproxyd check reported unreadable key', {
+                        objectUrl,
+                        sproxydKey: loc.key,
+                        httpCode: res.statusCode,
+                        ringStatus: res.headers['x-scal-ring-status'],
+                    });
+                    keyUnreadable = true;
                 } else if (res.statusCode !== 200) {
                     log.error('sproxyd check returned HTTP error', {
                         objectUrl,
                         sproxydKey: loc.key,
                         httpCode: res.statusCode,
+                        ringStatus: res.headers['x-scal-ring-status'],
                     });
                     keyError = true;
                 } else if (config.verbose) {
@@ -770,28 +861,12 @@ function consumeStdin(ctx, cb) {
  * Get the process exit code reflecting the scan results
  *
  * @param {object} scanStatus - scan status counters
- * @return {number} - 0 if no issue was found, otherwise an exit code
- * specific to the first kind of issue found, in order of precedence:
- * 101 (missing sproxyd keys), 102 (duplicate sproxyd keys), 104
- * (empty metadata), 105 (broken metadata), 103 (other errors)
+ * @return {number} - 0 if no issue was found, otherwise the exit
+ * code of the first kind of issue found, see SCAN_ISSUES
  */
 function getExitCode(scanStatus) {
-    if (scanStatus.objectsWithMissingKeys) {
-        return 101;
-    }
-    if (scanStatus.objectsWithDupKeys) {
-        return 102;
-    }
-    if (scanStatus.objectsWithEmptyMetadata) {
-        return 104;
-    }
-    if (scanStatus.objectsWithBrokenMetadata) {
-        return 105;
-    }
-    if (scanStatus.objectsErrors) {
-        return 103;
-    }
-    return 0;
+    const match = SCAN_ISSUES.find(({ counter }) => scanStatus[counter]);
+    return match ? match.exitCode : 0;
 }
 
 /**
@@ -1000,7 +1075,7 @@ if (require.main === module) {
             // is logged before exiting
             abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
             // shell convention, to tell an interrupted scan from a
-            // completed one (0 or 101-105) and from a failed one (1)
+            // completed one (0 or 101-107) and from a failed one (1)
             process.exit(128 + os.constants.signals[signal]);
         });
     }
