@@ -302,7 +302,7 @@ function createScanContext(config, log, stdin, signal) {
         ctx.digestsStream = new BlockDigestsStream({ blockSize: config.listingDigestsBlockSize });
         ctx.levelStream = new BlockDigestsStorage({ levelPath: config.listingDigestsOutputDir });
         ctx.digestsStream.pipe(ctx.levelStream);
-        // the scan fails with this error, see listBucketIter() and main()
+        // the scan fails with this error, see listBucketIter() and runScan()
         ctx.levelStream.on('error', err => {
             ctx.digestsError = err;
             ctx.digestsStream.destroy();
@@ -1338,7 +1338,7 @@ function getExitCode(scanStatus) {
  * results, see getExitCode()
  * @return {undefined}
  */
-function main(ctx, cb) {
+function runScan(ctx, cb) {
     const { config } = ctx;
     ctx.progressTimer = setInterval(() => logProgress(ctx, 'progress update'), config.logProgressInterval * 1000);
     async.series(
@@ -1507,7 +1507,7 @@ function metadataScan({
         if (signal) {
             signal.addEventListener('abort', onAbort, { once: true });
         }
-        return main(ctx, (err, exitCode) => {
+        return runScan(ctx, (err, exitCode) => {
             if (signal) {
                 signal.removeEventListener('abort', onAbort);
             }
