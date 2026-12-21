@@ -641,11 +641,26 @@ function checkMetadata(ctx, bucket, key, value, md) {
     return true;
 }
 
-function checkSproxydKeys(ctx, objectUrl, locations, cb) {
+/**
+ * Normalize the entries of a locations array: metadata written
+ * before md-model-version 2 stores each location as a bare sproxyd
+ * key string, which belongs to the legacy "sproxyd" location
+ *
+ * @param {Array} locations - locations array from metadata, not
+ * modified as the listing digests need the original metadata
+ * @return {object[]} - location objects, with at least a "key" and,
+ * for bare string entries, a "dataStoreName" attribute
+ */
+function normalizeLocations(locations) {
+    return locations.map(loc => (typeof loc === 'string' ? { key: loc, dataStoreName: 'sproxyd' } : loc));
+}
+
+function checkSproxydKeys(ctx, objectUrl, mdLocations, cb) {
     const { config, log, status } = ctx;
-    if (!validateLocations(objectUrl, locations, status, ctx.findDuplicateSproxydKeys)) {
+    if (!validateLocations(objectUrl, mdLocations, status, ctx.findDuplicateSproxydKeys)) {
         return process.nextTick(cb);
     }
+    const locations = normalizeLocations(mdLocations);
 
     let keyError = false;
     let keyMissing = false;
