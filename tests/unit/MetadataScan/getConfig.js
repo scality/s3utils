@@ -22,6 +22,7 @@ describe('MetadataScan/getConfig', () => {
             listingLimit: 1000,
             mpuOnly: false,
             checkMissingSproxydKeys: false,
+            locationConfigFile: undefined,
             listingDigestsOutputDir: undefined,
             listingDigestsBlockSize: 1000,
         });
@@ -39,6 +40,7 @@ describe('MetadataScan/getConfig', () => {
             LISTING_LIMIT: '100',
             MPU_ONLY: '1',
             CHECK_MISSING_SPROXYD_KEYS: '1',
+            LOCATION_CONFIG_FILE: '/conf/locationConfig.json',
             LISTING_DIGESTS_OUTPUT_DIR: '/tmp/digests',
             LISTING_DIGESTS_BLOCK_SIZE: '50',
         };
@@ -55,6 +57,7 @@ describe('MetadataScan/getConfig', () => {
             listingLimit: 100,
             mpuOnly: true,
             checkMissingSproxydKeys: true,
+            locationConfigFile: '/conf/locationConfig.json',
             listingDigestsOutputDir: '/tmp/digests',
             listingDigestsBlockSize: 50,
         });

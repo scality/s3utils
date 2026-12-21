@@ -1,12 +1,15 @@
 const http = require('http');
 
+const DEFAULT_ALIAS = 'arc';
+
 /**
  * Minimal fake sproxyd server, implementing what is needed to check
  * the existence of sproxyd keys:
  *
- * - GET /.conf returns the ring driver alias
+ * - GET /.conf returns one ring driver per alias of "aliases", by
+ *   default the single "arc" alias
  *
- * - HEAD /<alias>/<key> returns 200, unless the key is registered as
+ * - HEAD /<alias>/<key> of any of these aliases returns 200, unless the key is registered as
  *   missing (404), as unreadable (422, with a SCAL_RING_ECORRUPT ring
  *   status as the RING returns for a corrupted ARC key) or as failing
  *   (500, with a SCAL_RING_ERROR ring status), or requests are held
@@ -17,7 +20,7 @@ const http = require('http');
  */
 class FakeSproxyd {
     constructor() {
-        this.alias = 'arc';
+        this.aliases = [DEFAULT_ALIAS];
         this.missingKeys = new Set();
         this.unreadableKeys = new Set();
         this.failingKeys = new Set();
@@ -36,11 +39,15 @@ class FakeSproxyd {
         }
         if (req.method === 'GET' && req.url === '/.conf') {
             res.writeHead(this.confStatus, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ 'ring_driver:0': { alias: this.alias } }));
+            const conf = { general: { port: this.server.address().port } };
+            for (const [i, alias] of this.aliases.entries()) {
+                conf[`ring_driver:${i}`] = { alias };
+            }
+            conf[`ring_driver:${this.aliases.length}`] = { type: 'undef' };
+            return res.end(JSON.stringify(conf));
         }
-        const prefix = `/${this.alias}/`;
-        if (req.method === 'HEAD' && req.url.startsWith(prefix)) {
-            const key = req.url.slice(prefix.length);
+        const [, alias, key] = req.url.split('/');
+        if (req.method === 'HEAD' && this.aliases.includes(alias) && key) {
             if (this.missingKeys.has(key)) {
                 res.writeHead(404);
             } else if (this.unreadableKeys.has(key)) {
@@ -57,6 +64,15 @@ class FakeSproxyd {
     }
 
     /**
+     * Alias of the first ring driver, the only one by default
+     *
+     * @return {string} - ring driver alias
+     */
+    get alias() {
+        return this.aliases[0];
+    }
+
+    /**
      * Hold HEAD requests without responding, until reset() or stop()
      * is called, to keep them in flight
      *
@@ -69,13 +85,15 @@ class FakeSproxyd {
     }
 
     /**
-     * Reset the fake behavior: all keys exist, /.conf succeeds,
+     * Reset the fake behavior: a single ring driver with the default
+     * alias, all keys exist, /.conf succeeds,
      * requests are not held anymore and the recorded requests are
      * cleared
      *
      * @return {undefined}
      */
     reset() {
+        this.aliases = [DEFAULT_ALIAS];
         this.missingKeys.clear();
         this.unreadableKeys.clear();
         this.failingKeys.clear();
