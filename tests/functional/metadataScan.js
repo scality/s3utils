@@ -540,8 +540,10 @@ describe('metadataScan', () => {
             const [key1, key2] = newSproxydKeys(2);
             // raw JSON holding two "versionId" fields, the first one
             // being the legit one
-            const dupVersionIdMD = JSON.stringify(objectMD([key1], { versionId: 'v2' }))
-                .replace(/}$/, ',"versionId":"v1"}');
+            const dupVersionIdMD = JSON.stringify(objectMD([key1], { versionId: 'v2' })).replace(
+                /}$/,
+                ',"versionId":"v1"}',
+            );
             const bucket = await setupBucket({
                 'versioned': dupVersionIdMD,
                 'versioned\0v1': objectMD([key2], { versionId: 'v1' }),
