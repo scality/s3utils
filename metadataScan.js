@@ -18,6 +18,8 @@ const AbortedError = require('./MetadataScan/AbortedError');
 const httpRequest = require('./MetadataScan/httpRequest');
 const getJSON = require('./MetadataScan/getJSON');
 const getBucketVFormat = require('./MetadataScan/getBucketVFormat');
+const createSproxydLocationResolver = require('./MetadataScan/createSproxydLocationResolver');
+const getLocationConfig = require('./utils/locationConfig');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
 const BlockDigestsStorage = require('./CompareRaftMembers/BlockDigestsStorage');
 const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
@@ -139,6 +141,12 @@ const SCAN_ISSUES = [
         description: 'objects with whitespace after the JSON object in their metadata',
     },
     {
+        counter: 'objectsWithUnresolvedLocations',
+        logField: 'haveUnresolvedLocations',
+        exitCode: 117,
+        description: 'objects with sproxyd keys not checked, as their location is not in the location configuration',
+    },
+    {
         counter: 'objectsErrors',
         logField: 'errors',
         exitCode: 103,
@@ -249,6 +257,9 @@ function createScanStatus(config) {
     const status = {
         objectsSkipped: 0,
         objectsScanned: 0,
+        // objects with keys of locations not stored on sproxyd, which
+        // are neither checked nor compared for duplicates
+        objectsWithKeysNotOnSproxyd: 0,
         ...Object.fromEntries(SCAN_ISSUES.map(({ counter }) => [counter, 0])),
         bucketInProgress: null,
         KeyMarker: '',
@@ -258,6 +269,7 @@ function createScanStatus(config) {
         // only updated by sproxyd key checks
         delete status.objectsWithMissingKeys;
         delete status.objectsWithUnreadableKeys;
+        delete status.objectsWithUnresolvedLocations;
     }
     return status;
 }
@@ -286,7 +298,10 @@ function createScanContext(config, log, stdin, signal) {
         requestOptions: { agent: httpAgent, signal },
         status: createScanStatus(config),
         remainingBuckets: config.buckets || [],
-        sproxydAlias: undefined,
+        // resolves the "dataStoreName" of a location to the sproxyd
+        // ring driver to check its keys with, see
+        // initSproxydLocationResolver()
+        resolveSproxydLocation: undefined,
         // state of the bucket in progress, see createBucketState()
         bucketState: undefined,
         // number of null versions found stored both in a master key
@@ -380,6 +395,7 @@ function logProgress(ctx, message) {
     log.info(message, {
         skipped: status.objectsSkipped,
         scanned: status.objectsScanned,
+        haveKeysNotOnSproxyd: status.objectsWithKeysNotOnSproxyd,
         // counters left undefined are not logged
         ...Object.fromEntries(SCAN_ISSUES.map(({ counter, logField }) => [logField, status[counter]])),
         url: getObjectURL(status.bucketInProgress, status.KeyMarker),
@@ -448,13 +464,43 @@ function waitForEvent(ctx, emitter, events, cb) {
     }
 }
 
-function getSproxydAlias(ctx, cb) {
-    getJSON(ctx.requestOptions, `http://${ctx.config.sproxydHostport}/.conf`, (err, resp) => {
+/**
+ * Set up the resolution of locations to sproxyd ring drivers, from the
+ * location configuration file if given, and from the sproxyd
+ * configuration when checking for missing sproxyd keys
+ *
+ * @param {object} ctx - scan context
+ * @param {function} cb - callback(err)
+ * @return {undefined}
+ */
+function initSproxydLocationResolver(ctx, cb) {
+    const { config, log } = ctx;
+    let locationConfig = null;
+    if (config.locationConfigFile) {
+        locationConfig = getLocationConfig(log, config.locationConfigFile);
+        if (!locationConfig) {
+            return process.nextTick(
+                cb,
+                new Error(`location configuration file ${config.locationConfigFile} is missing or is not valid JSON`),
+            );
+        }
+    }
+    const createResolver = sproxydConf => {
+        try {
+            ctx.resolveSproxydLocation = createSproxydLocationResolver(sproxydConf, locationConfig);
+        } catch (err) {
+            return cb(err);
+        }
+        return cb();
+    };
+    if (!config.checkMissingSproxydKeys) {
+        return process.nextTick(createResolver, null);
+    }
+    return getJSON(ctx.requestOptions, `http://${config.sproxydHostport}/.conf`, (err, sproxydConf) => {
         if (err) {
             return cb(err);
         }
-        ctx.sproxydAlias = resp['ring_driver:0'].alias;
-        return cb();
+        return createResolver(sproxydConf);
     });
 }
 
@@ -662,11 +708,29 @@ function checkSproxydKeys(ctx, objectUrl, mdLocations, cb) {
     if (!validateLocations(objectUrl, mdLocations, status, ctx.findDuplicateSproxydKeys)) {
         return process.nextTick(cb);
     }
-    const locations = normalizeLocations(mdLocations);
+    const locations = [];
+    let keyNotOnSproxyd = false;
+    for (const loc of normalizeLocations(mdLocations)) {
+        const resolution = ctx.resolveSproxydLocation(loc.dataStoreName, loc.key);
+        if (resolution.kind === 'notSproxyd') {
+            keyNotOnSproxyd = true;
+            if (config.verbose) {
+                log.info('location not stored on sproxyd, key skipped', {
+                    objectUrl,
+                    key: loc.key,
+                    dataStoreName: loc.dataStoreName,
+                    locationType: resolution.type,
+                });
+            }
+        } else {
+            locations.push({ ...loc, resolution });
+        }
+    }
 
     let keyError = false;
     let keyMissing = false;
     let keyUnreadable = false;
+    let locationUnresolved = false;
     let dupKey = false;
 
     const onComplete = err => {
@@ -675,12 +739,18 @@ function checkSproxydKeys(ctx, objectUrl, mdLocations, cb) {
             return cb(err);
         }
         status.objectsScanned += 1;
+        if (keyNotOnSproxyd) {
+            status.objectsWithKeysNotOnSproxyd += 1;
+        }
         // an object can be counted in several counters
         if (keyMissing) {
             status.objectsWithMissingKeys += 1;
         }
         if (keyUnreadable) {
             status.objectsWithUnreadableKeys += 1;
+        }
+        if (locationUnresolved) {
+            status.objectsWithUnresolvedLocations += 1;
         }
         if (keyError) {
             status.objectsErrors += 1;
@@ -705,61 +775,61 @@ function checkSproxydKeys(ctx, objectUrl, mdLocations, cb) {
     }
     if (!config.checkMissingSproxydKeys) {
         if (config.verbose) {
-            locations.forEach(loc =>
+            for (const loc of locations) {
                 log.info('sproxyd key', {
                     objectUrl,
                     sproxydKey: loc.key,
-                }),
-            );
+                    dataStoreName: loc.dataStoreName,
+                });
+            }
         }
         return process.nextTick(onComplete);
     }
     return async.eachSeries(
         locations,
         (loc, locDone) => {
+            const { resolution } = loc;
+            const keyInfo = { objectUrl, sproxydKey: loc.key, dataStoreName: loc.dataStoreName };
+            if (resolution.kind === 'unresolved') {
+                log.error('location of sproxyd key not in the location configuration', keyInfo);
+                locationUnresolved = true;
+                return process.nextTick(locDone);
+            }
+            keyInfo.sproxydAlias = resolution.alias;
             // existence check
-            const sproxydUrl = `http://${config.sproxydHostport}/${ctx.sproxydAlias}/${loc.key}`;
-            httpRequest(ctx.requestOptions, 'HEAD', sproxydUrl, (err, res) => {
+            const sproxydUrl = `http://${config.sproxydHostport}/${resolution.alias}/${loc.key}`;
+            return httpRequest(ctx.requestOptions, 'HEAD', sproxydUrl, (err, res) => {
                 if (err instanceof AbortedError) {
                     return locDone(err);
                 }
                 if (err) {
                     log.error('sproxyd check error', {
-                        objectUrl,
-                        sproxydKey: loc.key,
+                        ...keyInfo,
                         error: { message: err.message },
                     });
                     keyError = true;
                 } else if (res.statusCode === 404) {
-                    log.error('sproxyd check reported missing key', {
-                        objectUrl,
-                        sproxydKey: loc.key,
-                    });
+                    log.error('sproxyd check reported missing key', keyInfo);
                     keyMissing = true;
                 } else if (res.statusCode === 422) {
                     // the RING cannot process the existing key,
                     // e.g. SCAL_RING_ECORRUPT: too few ARC parts left
                     // to rebuild the data (possible ARC orphan)
                     log.error('sproxyd check reported unreadable key', {
-                        objectUrl,
-                        sproxydKey: loc.key,
+                        ...keyInfo,
                         httpCode: res.statusCode,
                         ringStatus: res.headers['x-scal-ring-status'],
                     });
                     keyUnreadable = true;
                 } else if (res.statusCode !== 200) {
                     log.error('sproxyd check returned HTTP error', {
-                        objectUrl,
-                        sproxydKey: loc.key,
+                        ...keyInfo,
                         httpCode: res.statusCode,
                         ringStatus: res.headers['x-scal-ring-status'],
                     });
                     keyError = true;
                 } else if (config.verbose) {
-                    log.info('sproxyd check returned success', {
-                        objectUrl,
-                        sproxydKey: loc.key,
-                    });
+                    log.info('sproxyd check returned success', keyInfo);
                 }
                 return locDone();
             });
@@ -1361,12 +1431,7 @@ function runScan(ctx, cb) {
     ctx.progressTimer = setInterval(() => logProgress(ctx, 'progress update'), config.logProgressInterval * 1000);
     async.series(
         [
-            done => {
-                if (!config.checkMissingSproxydKeys) {
-                    return done();
-                }
-                return getSproxydAlias(ctx, done);
-            },
+            done => initSproxydLocationResolver(ctx, done),
             done => raftSessionsToBuckets(ctx, done),
             done => {
                 if (config.fromUrl) {
