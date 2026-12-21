@@ -473,6 +473,7 @@ describe('metadataScan', () => {
                 haveMalformedMetadata: 0,
                 haveDupKeys: 0,
                 haveEmptyMetadata: 0,
+                haveInfiniteVersionIdStub: 0,
                 haveBrokenMetadata: 0,
                 haveDupVersionIds: 0,
                 haveTrailingWhitespace: 0,
@@ -520,6 +521,40 @@ describe('metadataScan', () => {
             const emptyLogs = findLogs(logs, 'object with empty metadata found');
             expect(emptyLogs).toHaveLength(1);
             expect(emptyLogs[0].data.objectUrl).toBe(`s3://${bucket}/empty-md`);
+        });
+
+        it('should detect objects with only an infinite version ID and isNull in metadata', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            const stubMD = { versionId: '99999999999999999999RG001  ', isNull: true };
+            const bucket = await setupBucket({
+                // each stored entry is reported
+                'stub': stubMD,
+                'stub\u000099999999999999999999RG001  ': stubMD,
+                // other versions of the same object are scanned normally
+                'stub\0v1': objectMD([key1], { versionId: 'v1' }),
+                'regular': objectMD([key2]),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(111);
+            expect(status).toMatchObject({
+                objectsScanned: 4,
+                objectsWithInfiniteVersionIdStub: 2,
+                objectsWithBrokenMetadata: 0,
+                objectsErrors: 0,
+            });
+            const stubLogs = findLogs(logs, 'object with only an infinite version ID and isNull in metadata found');
+            expect(stubLogs.map(entry => entry.data)).toEqual([
+                { objectUrl: `s3://${bucket}/stub`, versionId: '99999999999999999999RG001  ' },
+                {
+                    objectUrl: `s3://${bucket}/stub%0099999999999999999999RG001%20%20`,
+                    versionId: '99999999999999999999RG001  ',
+                },
+            ]);
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD ')).sort()).toEqual(
+                [key1, key2].map(key => `HEAD /${fakeSproxyd.alias}/${key}`).sort(),
+            );
         });
 
         it('should detect objects with truncated or malformed metadata', async () => {
@@ -682,11 +717,83 @@ describe('metadataScan', () => {
                 objectsWithDupVersionIds: 1,
             });
             const dupLogs = findLogs(logs, 'object master metadata with duplicate "versionId" field found');
-            expect(dupLogs).toHaveLength(1);
-            expect(dupLogs[0].data).toMatchObject({
-                objectUrl: `s3://${bucket}/versioned`,
-                firstVersionId: 'v2',
+            expect(dupLogs.map(entry => entry.data)).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/versioned`,
+                    firstVersionId: 'v2',
+                    versionedKeyUrl: `s3://${bucket}/versioned%00v2`,
+                },
+            ]);
+        });
+
+        it('should detect a duplicate "versionId" field in fetched master key metadata', async () => {
+            const noLocationMD = objectMD(newSproxydKeys(1), { versionId: 'v1' });
+            delete noLocationMD.location;
+            const bucket = await setupBucket({
+                // fetched as its location may have been trimmed from
+                // the listing, and reported once
+                'no-location': JSON.stringify(noLocationMD).replace(/}$/, ',"versionId":"v2"}'),
+                // skipped, as the first version ID is kept before
+                // fetching the metadata of the master key
+                'no-location\0v1': noLocationMD,
             });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            // the fetched metadata have no location either, as it was
+            // never stored, so they are reported as broken metadata,
+            // which take precedence in the exit code
+            expect(exitCode).toBe(105);
+            expect(status).toMatchObject({
+                objectsScanned: 1,
+                objectsWithDupVersionIds: 1,
+                objectsWithBrokenMetadata: 1,
+            });
+            const dupLogs = findLogs(logs, 'object master metadata with duplicate "versionId" field found');
+            expect(dupLogs.map(entry => entry.data)).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/no-location`,
+                    firstVersionId: 'v1',
+                    versionedKeyUrl: `s3://${bucket}/no-location%00v1`,
+                },
+            ]);
+        });
+
+        it('should detect objects with a missing or invalid content-length', async () => {
+            const [key1, key2, key3, key4] = newSproxydKeys(4);
+            const noContentLengthMD = objectMD([key1]);
+            delete noContentLengthMD['content-length'];
+            const bucket = await setupBucket({
+                'no-content-length': noContentLengthMD,
+                'string-content-length': objectMD([key2], { 'content-length': '1' }),
+                'negative-content-length': objectMD([key3], { 'content-length': -1 }),
+                // PHDs have no content-length
+                'phd': { isPHD: true },
+                'regular': objectMD([key4]),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(105);
+            expect(status).toMatchObject({
+                objectsScanned: 4,
+                objectsWithBrokenMetadata: 3,
+            });
+            expect(findLogs(logs, 'object with missing content-length found').map(entry => entry.data)).toEqual([
+                { objectUrl: `s3://${bucket}/no-content-length` },
+            ]);
+            expect(
+                findLogs(logs, 'object with invalid content-length found')
+                    .map(entry => entry.data)
+                    .sort((a, b) => a.objectUrl.localeCompare(b.objectUrl)),
+            ).toEqual([
+                { objectUrl: `s3://${bucket}/negative-content-length`, contentLength: -1 },
+                { objectUrl: `s3://${bucket}/string-content-length`, contentLength: '1' },
+            ]);
+            // the locations of objects with broken metadata are not checked
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD '))).toEqual([
+                `HEAD /${fakeSproxyd.alias}/${key4}`,
+            ]);
         });
 
         it('should only scan MPU objects with --mpu-only', async () => {
@@ -1162,6 +1269,71 @@ describe('metadataScan', () => {
             expect(fetchErrorLogs).toHaveLength(1);
             expect(fetchErrorLogs[0].data.objectUrl).toBe(`s3://${bucket}/does-not-exist`);
             expect(findLogs(logs, 'missing "bucket" attribute in JSON stream item')).toHaveLength(1);
+        });
+
+        it('should not check the locations of PHDs and non-MPU objects with --mpu-only', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            const bucket = await setupBucket({
+                phd: { isPHD: true },
+                regular: objectMD([key1]),
+                mpu: mpuObjectMD([key2]),
+            });
+            const stdin = Readable.from(['phd', 'regular', 'mpu'].map(key => `${JSON.stringify({ bucket, key })}\n`));
+
+            const { status, exitCode, logs } = await runScan(
+                ['--keys-from-stdin', '--mpu-only', '--check-missing-sproxyd-keys'],
+                { stdin },
+            );
+
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({
+                // mpu
+                objectsScanned: 1,
+                // regular
+                objectsSkipped: 1,
+                objectsWithBrokenMetadata: 0,
+            });
+            expect(logs.filter(entry => entry.level === 'error')).toEqual([]);
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD '))).toEqual([
+                `HEAD /${fakeSproxyd.alias}/${key2}`,
+            ]);
+        });
+
+        it('should detect empty metadata and duplicate "versionId" fields of the objects given as input', async () => {
+            const bucket = await setupBucket({
+                'empty-md': '{}',
+                'versioned': JSON.stringify(objectMD(newSproxydKeys(1), { versionId: 'v1' })).replace(
+                    /}$/,
+                    ',"versionId":"v2"}',
+                ),
+                // empty object, not to be reported
+                'empty': objectMD([], { 'content-length': 0, 'location': null }),
+            });
+            const stdin = Readable.from(
+                [
+                    { bucket, key: 'empty-md' },
+                    { bucket, key: 'versioned' },
+                    { bucket, key: 'empty' },
+                ].map(item => `${JSON.stringify(item)}\n`),
+            );
+
+            const { status, exitCode, logs } = await runScan(['--keys-from-stdin'], { stdin });
+
+            expect(exitCode).toBe(104);
+            expect(status).toMatchObject({
+                objectsScanned: 3,
+                objectsWithEmptyMetadata: 1,
+                objectsWithDupVersionIds: 1,
+                objectsWithBrokenMetadata: 0,
+            });
+            expect(findLogs(logs, 'object with empty metadata found').map(entry => entry.data.objectUrl)).toEqual([
+                `s3://${bucket}/empty-md`,
+            ]);
+            expect(
+                findLogs(logs, 'object master metadata with duplicate "versionId" field found').map(
+                    entry => entry.data.objectUrl,
+                ),
+            ).toEqual([`s3://${bucket}/versioned`]);
         });
     });
 });
