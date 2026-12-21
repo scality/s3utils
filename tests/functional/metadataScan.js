@@ -462,7 +462,20 @@ describe('metadataScan', () => {
                 objectsErrors: 0,
             });
             expect(logs.filter(entry => entry.level === 'error')).toEqual([]);
-            expect(findLogs(logs, 'completed scan')).toHaveLength(1);
+            const summary = findLogs(logs, 'completed scan');
+            expect(summary).toHaveLength(1);
+            // sproxyd keys were not checked: no "haveMissingKeys" nor
+            // "haveUnreadableKeys" field
+            expect(summary[0].data).toEqual({
+                skipped: 0,
+                scanned: 4,
+                haveDupKeys: 0,
+                haveEmptyMetadata: 0,
+                haveBrokenMetadata: 0,
+                haveDupVersionIds: 0,
+                errors: 0,
+                url: 's3://',
+            });
         });
 
         it('should detect sproxyd keys shared by multiple objects', async () => {
@@ -520,6 +533,36 @@ describe('metadataScan', () => {
             expect(status).toMatchObject({
                 objectsScanned: 3,
                 objectsWithBrokenMetadata: 2,
+            });
+        });
+
+        it('should detect master keys with a duplicate "versionId" field', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            // raw JSON holding two "versionId" fields, the first one
+            // being the legit one
+            const dupVersionIdMD = JSON.stringify(objectMD([key1], { versionId: 'v2' }))
+                .replace(/}$/, ',"versionId":"v1"}');
+            const bucket = await setupBucket({
+                'versioned': dupVersionIdMD,
+                'versioned\0v1': objectMD([key2], { versionId: 'v1' }),
+                'versioned\0v2': objectMD([key1], { versionId: 'v2' }),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(107);
+            expect(status).toMatchObject({
+                // versioned (master) and versioned\0v1: the first
+                // "versionId" is used to skip versioned\0v2
+                objectsScanned: 2,
+                objectsWithDupKeys: 0,
+                objectsWithDupVersionIds: 1,
+            });
+            const dupLogs = findLogs(logs, 'object master metadata with duplicate "versionId" field found');
+            expect(dupLogs).toHaveLength(1);
+            expect(dupLogs[0].data).toMatchObject({
+                objectUrl: `s3://${bucket}/versioned`,
+                firstVersionId: 'v2',
             });
         });
 
@@ -702,6 +745,66 @@ describe('metadataScan', () => {
                 objectUrl: `s3://${bucket}/object2`,
                 sproxydKey: failingKey,
                 httpCode: 500,
+                ringStatus: 'SCAL_RING_ERROR',
+            });
+        });
+
+        it('should detect unreadable sproxyd keys apart from errors', async () => {
+            const [key1, key2, unreadableKey1, unreadableKey2] = newSproxydKeys(4);
+            fakeSproxyd.unreadableKeys.add(unreadableKey1);
+            fakeSproxyd.unreadableKeys.add(unreadableKey2);
+            const bucket = await setupBucket({
+                object1: objectMD([key1]),
+                object2: objectMD([key2, unreadableKey1]),
+                object3: objectMD([unreadableKey2]),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(106);
+            expect(status).toMatchObject({
+                objectsScanned: 3,
+                objectsWithMissingKeys: 0,
+                objectsWithUnreadableKeys: 2,
+                objectsErrors: 0,
+            });
+            const unreadableLogs = findLogs(logs, 'sproxyd check reported unreadable key');
+            expect(unreadableLogs).toHaveLength(2);
+            expect(unreadableLogs.map(entry => entry.data.sproxydKey).sort()).toEqual(
+                [unreadableKey1, unreadableKey2].sort(),
+            );
+            for (const entry of unreadableLogs) {
+                expect(entry.data).toMatchObject({
+                    httpCode: 422,
+                    ringStatus: 'SCAL_RING_ECORRUPT',
+                });
+            }
+            expect(findLogs(logs, 'sproxyd check returned HTTP error')).toHaveLength(0);
+            const summary = findLogs(logs, 'completed scan');
+            expect(summary).toHaveLength(1);
+            expect(summary[0].data).toMatchObject({
+                haveUnreadableKeys: 2,
+                errors: 0,
+            });
+        });
+
+        it('should count an object both with missing keys and with unreadable keys', async () => {
+            const [missingKey, unreadableKey] = newSproxydKeys(2);
+            fakeSproxyd.missingKeys.add(missingKey);
+            fakeSproxyd.unreadableKeys.add(unreadableKey);
+            const bucket = await setupBucket({
+                object: mpuObjectMD([missingKey, unreadableKey]),
+            });
+
+            const { status, exitCode } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            // missing keys take precedence in the exit code
+            expect(exitCode).toBe(101);
+            expect(status).toMatchObject({
+                objectsScanned: 1,
+                objectsWithMissingKeys: 1,
+                objectsWithUnreadableKeys: 1,
+                objectsErrors: 0,
             });
         });
 
