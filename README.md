@@ -443,9 +443,16 @@ that:
    added by a manual edit of the metadata
 5. object metadata does not only hold an "infinite" version ID and
    "isNull", e.g. `{"versionId":"99999999999999999999RG001  ","isNull":true}`
+6. objects with versioned keys have a master key
+7. master keys of versions that are not null versions have a versioned
+   key of their version ID, which is the latest version of the object,
+   and master keys of null versions are of the latest version
+8. master keys of null versions have no null key, as an object has at
+   most one null version
+9. master keys with no "versionId" have no versioned key nor null key
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2), S3C-11340 (3) or S3C-9356 (5).
+(1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
 
 With `--check-missing-sproxyd-keys` (or `CHECK_MISSING_SPROXYD_KEYS=1`),
 it also verifies that all sproxyd keys referenced by objects exist on
@@ -456,6 +463,12 @@ The script can also be used to generate block digests from the listing
 results as seen by the leader, for the purpose of finding
 discrepancies between raft members, that can be caused by bugs like
 S3C-5739.
+
+The versioning key format of each scanned bucket is fetched from the
+admin API of the leader of its raft session, at the address reported
+by bucketd. Like the listing, it is retried on errors, and the scan
+fails if all attempts fail. Buckets not in the v0 format are listed
+without their noncurrent versions, which are then not scanned.
 
 **Note**: this script was previously named
 `verifyBucketSproxydKeys.js`, which is kept as a symbolic link to
@@ -504,7 +517,8 @@ Options:
   --workers <number>, WORKERS=<number>
       concurrency value for sproxyd requests (default: 100)
   --[no-]verbose, VERBOSE=<bool>
-      more verbose output (shows one line for every sproxyd key)
+      more verbose output (shows one line for every sproxyd key, and for every
+      null version stored both in master and versioned keys)
   --log-progress-interval <number>, LOG_PROGRESS_INTERVAL=<number>
       interval in seconds between progress update log lines (default: 10)
   --listing-limit <number>, LISTING_LIMIT=<number>
@@ -547,6 +561,16 @@ log line gives all the counters.
       found objects with metadata holding only an "infinite" version ID and "isNull"
   105
       found objects with broken metadata (missing or invalid content-length, or invalid location array)
+  112
+      found objects with versioned keys but no master key
+  113
+      found objects with a master key but no versioned key of its version
+  114
+      found objects with a master key not of their latest version
+  115
+      found objects with a master key of a null version and a null key
+  116
+      found objects with a non-versioned master key and versioned keys
   107
       found objects with a duplicate "versionId" metadata field
   110
@@ -650,6 +674,23 @@ Logged fields:
   missing or invalid "content-length" (not a non-negative integer),
   or with an invalid location array
 
+* **haveVersionWithoutMaster**: number of objects found with versioned
+  keys but no master key
+
+* **haveMasterWithoutVersion**: number of objects found with a master
+  key of a version that is not a null version, but no versioned key
+  of its version ID
+
+* **haveMasterNotLatest**: number of objects found with a master key
+  not of their latest version, i.e. whose first versioned key is of a
+  more recent version
+
+* **haveNullMasterAndNullKey**: number of objects found with a master
+  key of a null version and a null key
+
+* **haveNonVersionedMasterAndVersions**: number of objects found with
+  a non-versioned master key and versioned keys or a null key
+
 * **haveDupVersionIds**: number of objects found with a duplicate
   "versionId" field in their master metadata
 
@@ -672,6 +713,53 @@ Example:
 "haveMissingKeys":2,"haveDupKeys":0,"url":"s3://some-bucket/object1234","level":"info",
 "message":"progress update","hostname":"e923ec732b42","pid":67}
 ```
+
+### Warnings
+
+```
+bucket not in v0 versioning key format: noncurrent versions are not scanned
+```
+
+This message is reported once per bucket whose versioning key format
+is not v0, e.g. v1: such buckets are listed without their noncurrent
+versions, so only their latest version is scanned.
+
+Logged fields:
+
+- **bucket**: bucket name
+
+- **vFormat**: versioning key format of the bucket, e.g. `v1`
+
+```
+null versions stored both in master and versioned keys found
+```
+
+This message is reported once at the end of a completed scan, if the
+latest version of some objects is a null version (`isNull` attribute
+in their master key), also stored in a versioned key of the same
+version ID. Some older releases created such entries: they use extra
+space but are not known to cause issues.
+
+Logged fields:
+
+- **count**: number of such null versions found
+
+- **hint**: without `--verbose`, tells that `--verbose` logs each of
+  them, see below
+
+```
+null version stored both in master and versioned key found
+```
+
+With `--verbose`, this message is reported for each null version
+counted in the message above.
+
+Logged fields:
+
+- **objectUrl**: URL of the master key: `s3://bucket/object`
+
+- **versionedKeyUrl**: URL of the versioned key of the same version
+  ID: `s3://bucket/object%00UrlEncodedVersionId`
 
 ### Issue reports
 
@@ -963,6 +1051,95 @@ Logged fields:
 
 - **versionedKeyUrl**: URL of the versioned key matching the first
   version ID: `s3://bucket/object%00UrlEncodedVersionId`
+
+```
+object versioned key without master key found
+```
+
+This message is reported when versioned keys of an object are listed
+without its master key, which should be listed first. It is reported
+once per object, and its versioned keys are otherwise scanned
+normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the object without master key:
+  `s3://bucket/object`
+
+- **versionedKeyUrl**: URL of its first listed versioned key:
+  `s3://bucket/object%00UrlEncodedVersionId`
+
+```
+object master key without versioned key found
+```
+
+This message is reported when the master key of a version that is not
+a null version (no `isNull` attribute), and not a PHD, has a version ID
+that no versioned key of the object has. The object is otherwise
+scanned normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the master key: `s3://bucket/object`
+
+- **versionId**: version ID of the master key
+
+```
+object master key not of the latest version found
+```
+
+This message is reported when the first versioned key listed after a
+master key, other than a PHD, is of a more recent version than the
+master key, i.e. has a smaller version ID, as versioned keys are
+listed from the most recent version. The null key of a null version
+(`object%00`) is not taken into account. If the master key, of a
+version that is not a null version, also has no versioned key of its
+version ID, it is also reported as without versioned key. The object
+is otherwise scanned normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the master key: `s3://bucket/object`
+
+- **versionId**: version ID of the master key
+
+- **latestVersionedKeyUrl**: URL of the first versioned key listed,
+  of the latest version: `s3://bucket/object%00UrlEncodedVersionId`
+
+```
+object null master key with a null key found
+```
+
+This message is reported when the master key of a null version
+(`isNull` attribute) is followed by a null key (`object%00`), where a
+null version not stored in the master key is stored. As an object has
+at most one null version, they either are two different null versions,
+or the null key duplicates the master key. The object is otherwise
+scanned normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the master key: `s3://bucket/object`
+
+- **versionId**: version ID of the master key
+
+- **nullKeyUrl**: URL of the null key: `s3://bucket/object%00`
+
+```
+object non-versioned master key with versioned keys found
+```
+
+This message is reported when a master key with no `versionId`
+attribute, and not a PHD, is followed by
+versioned keys or a null key of the same object. It is reported once
+per object, which is otherwise scanned normally.
+
+Logged fields:
+
+- **objectUrl**: URL of the master key: `s3://bucket/object`
+
+- **versionedKeyUrl**: URL of the first versioned key or null key
+  listed: `s3://bucket/object%00[UrlEncodedVersionId]`
 
 # Compare follower's databases against leader view
 
