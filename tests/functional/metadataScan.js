@@ -1254,6 +1254,35 @@ describe('metadataScan', () => {
             });
         });
 
+        it('should check sproxyd keys of locations stored as bare strings', async () => {
+            const [key1, missingKey, dupKey] = newSproxydKeys(3);
+            fakeSproxyd.missingKeys.add(missingKey);
+            const bucket = await setupBucket({
+                object1: objectMD([key1, missingKey], { location: [key1, missingKey] }),
+                object2: objectMD([dupKey]),
+                object3: objectMD([dupKey], { location: [dupKey] }),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(101);
+            expect(status).toMatchObject({
+                objectsScanned: 3,
+                objectsWithMissingKeys: 1,
+                objectsWithDupKeys: 1,
+                objectsErrors: 0,
+            });
+            const missingLogs = findLogs(logs, 'sproxyd check reported missing key');
+            expect(missingLogs).toHaveLength(1);
+            expect(missingLogs[0].data).toMatchObject({
+                objectUrl: `s3://${bucket}/object1`,
+                sproxydKey: missingKey,
+            });
+            const dupLogs = findLogs(logs, 'duplicate sproxyd key found');
+            expect(dupLogs).toHaveLength(1);
+            expect(dupLogs[0].data).toMatchObject({ sproxydKey: dupKey });
+        });
+
         it('should count sproxyd errors', async () => {
             const [key1, failingKey] = newSproxydKeys(2);
             fakeSproxyd.failingKeys.add(failingKey);
