@@ -18,6 +18,7 @@ const AbortedError = require('./MetadataScan/AbortedError');
 const httpRequest = require('./MetadataScan/httpRequest');
 const getJSON = require('./MetadataScan/getJSON');
 const getBucketVFormat = require('./MetadataScan/getBucketVFormat');
+const { isInternalBucket, isMpuPart } = require('./MetadataScan/internalBuckets');
 const createSproxydLocationResolver = require('./MetadataScan/createSproxydLocationResolver');
 const getLocationConfig = require('./utils/locationConfig');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
@@ -49,6 +50,9 @@ const RETRY_OPTIONS = {
  * Each entry has:
  * - counter: scan status counter of objects with this issue
  * - logField: field reporting the counter in progress log lines
+ * - internalCounter: optional scan status counter of the entries of
+ *   internal buckets with this issue, e.g. MPU parts, counted apart as
+ *   they are not finished objects. It is logged under its own name.
  * - exitCode: exit code of a completed scan that found this issue
  * - description: description of the issue for the usage text
  */
@@ -56,26 +60,32 @@ const SCAN_ISSUES = [
     {
         counter: 'objectsWithMissingKeys',
         logField: 'haveMissingKeys',
+        internalCounter: 'mpuPartsWithMissingKeys',
         exitCode: 101,
-        description: 'objects with missing sproxyd keys',
+        description: 'objects or MPU parts with missing sproxyd keys',
     },
     {
         counter: 'objectsWithUnreadableKeys',
         logField: 'haveUnreadableKeys',
+        internalCounter: 'mpuPartsWithUnreadableKeys',
         exitCode: 106,
-        description: 'objects with sproxyd keys unreadable by the RING (HTTP 422)',
+        description: 'objects or MPU parts with sproxyd keys unreadable by the RING (HTTP 422)',
     },
     {
         counter: 'objectsWithTruncatedMetadata',
         logField: 'haveTruncatedMetadata',
+        internalCounter: 'internalEntriesWithTruncatedMetadata',
         exitCode: 108,
-        description: 'objects with truncated metadata (valid JSON up to its end)',
+        description: 'objects or internal entries with truncated metadata (valid JSON up to its end)',
     },
     {
         counter: 'objectsWithMalformedMetadata',
         logField: 'haveMalformedMetadata',
+        internalCounter: 'internalEntriesWithMalformedMetadata',
         exitCode: 109,
-        description: 'objects with malformed metadata (invalid JSON other than truncated, or not a JSON object)',
+        description:
+            'objects or internal entries with malformed metadata ' +
+            '(invalid JSON other than truncated, or not a JSON object)',
     },
     {
         counter: 'objectsWithDupKeys',
@@ -86,8 +96,9 @@ const SCAN_ISSUES = [
     {
         counter: 'objectsWithEmptyMetadata',
         logField: 'haveEmptyMetadata',
+        internalCounter: 'internalEntriesWithEmptyMetadata',
         exitCode: 104,
-        description: 'objects with empty metadata',
+        description: 'objects or internal entries with empty metadata',
     },
     {
         counter: 'objectsWithInfiniteVersionIdStub',
@@ -98,9 +109,10 @@ const SCAN_ISSUES = [
     {
         counter: 'objectsWithBrokenMetadata',
         logField: 'haveBrokenMetadata',
+        internalCounter: 'mpuPartsWithBrokenMetadata',
         exitCode: 105,
         description:
-            'objects with broken metadata (missing or invalid content-length, ' +
+            'objects or MPU parts with broken metadata (missing or invalid content-length, ' +
             'invalid location, or invalid sproxyd key)',
     },
     {
@@ -142,26 +154,34 @@ const SCAN_ISSUES = [
     {
         counter: 'objectsWithTrailingWhitespace',
         logField: 'haveTrailingWhitespace',
+        internalCounter: 'internalEntriesWithTrailingWhitespace',
         exitCode: 110,
-        description: 'objects with whitespace after the JSON object in their metadata',
+        description: 'objects or internal entries with whitespace after the JSON object in their metadata',
     },
     {
         counter: 'objectsWithUnresolvedLocations',
         logField: 'haveUnresolvedLocations',
+        internalCounter: 'mpuPartsWithUnresolvedLocations',
         exitCode: 117,
-        description: 'objects with sproxyd keys not checked, as their location is not in the location configuration',
+        description:
+            'objects or MPU parts with sproxyd keys not checked, ' +
+            'as their location is not in the location configuration',
     },
     {
         counter: 'objectsWithLocationTypeMismatch',
         logField: 'haveLocationTypeMismatch',
+        internalCounter: 'mpuPartsWithLocationTypeMismatch',
         exitCode: 118,
-        description: 'objects with a location "dataStoreType" not matching its type in the location configuration',
+        description:
+            'objects or MPU parts with a location "dataStoreType" ' +
+            'not matching its type in the location configuration',
     },
     {
         counter: 'objectsErrors',
         logField: 'errors',
+        internalCounter: 'internalEntriesErrors',
         exitCode: 103,
-        description: 'objects not fully checked because of errors',
+        description: 'objects or internal entries not fully checked because of errors',
     },
 ];
 
@@ -183,6 +203,39 @@ const OBJECT_COUNTERS = {
     unresolvedLocations: 'objectsWithUnresolvedLocations',
     errors: 'objectsErrors',
     dupKeys: 'objectsWithDupKeys',
+};
+
+/**
+ * Scan status counters updated by the checks of the metadata of any
+ * entry of an internal bucket
+ */
+const INTERNAL_ENTRY_COUNTERS = {
+    scanned: 'internalEntriesScanned',
+    truncatedMetadata: 'internalEntriesWithTruncatedMetadata',
+    malformedMetadata: 'internalEntriesWithMalformedMetadata',
+    emptyMetadata: 'internalEntriesWithEmptyMetadata',
+    trailingWhitespace: 'internalEntriesWithTrailingWhitespace',
+    errors: 'internalEntriesErrors',
+};
+
+/**
+ * Scan status counters updated by the checks of the locations of MPU
+ * parts
+ *
+ * There is no "dupKeys" counter, as parts are not checked for
+ * duplicate keys: an object shares the keys of the parts it was
+ * completed from, if they are not deleted yet.
+ */
+const MPU_PART_COUNTERS = {
+    scanned: 'mpuPartsScanned',
+    keysPerLocation: 'mpuPartsKeysPerLocation',
+    keysNotOnSproxyd: 'mpuPartsWithKeysNotOnSproxyd',
+    brokenMetadata: 'mpuPartsWithBrokenMetadata',
+    locationTypeMismatch: 'mpuPartsWithLocationTypeMismatch',
+    missingKeys: 'mpuPartsWithMissingKeys',
+    unreadableKeys: 'mpuPartsWithUnreadableKeys',
+    unresolvedLocations: 'mpuPartsWithUnresolvedLocations',
+    errors: 'internalEntriesErrors',
 };
 
 // usage text documenting the exit codes, in order of precedence for
@@ -275,6 +328,17 @@ class UsageError extends Error {}
 class BucketDeletedError extends Error {}
 
 /**
+ * Get the scan status counters of all kinds of issues
+ *
+ * @return {string[]} - counter names
+ */
+function getIssueCounters() {
+    return SCAN_ISSUES.flatMap(({ counter, internalCounter }) =>
+        internalCounter ? [counter, internalCounter] : [counter],
+    );
+}
+
+/**
  * Create the status of a scan, with all counters set to zero, except
  * the counters of sproxyd key checks when they are disabled, which
  * are left undefined so that they are not logged
@@ -292,7 +356,14 @@ function createScanStatus(config) {
         // number of keys of the scanned objects by "dataStoreName",
         // including keys that are not checked
         keysPerLocation: {},
-        ...Object.fromEntries(SCAN_ISSUES.map(({ counter }) => [counter, 0])),
+        // entries of internal buckets, including MPU parts
+        internalEntriesScanned: 0,
+        mpuPartsScanned: 0,
+        // same as "objectsWithKeysNotOnSproxyd", for MPU parts
+        mpuPartsWithKeysNotOnSproxyd: 0,
+        // same as "keysPerLocation", for the keys of MPU parts
+        mpuPartsKeysPerLocation: {},
+        ...Object.fromEntries(getIssueCounters().map(counter => [counter, 0])),
         bucketInProgress: null,
         KeyMarker: '',
         bucketsDeleted: 0,
@@ -302,10 +373,14 @@ function createScanStatus(config) {
         delete status.objectsWithMissingKeys;
         delete status.objectsWithUnreadableKeys;
         delete status.objectsWithUnresolvedLocations;
+        delete status.mpuPartsWithMissingKeys;
+        delete status.mpuPartsWithUnreadableKeys;
+        delete status.mpuPartsWithUnresolvedLocations;
     }
     if (!config.locationConfigFile) {
         // only updated with a location configuration
         delete status.objectsWithLocationTypeMismatch;
+        delete status.mpuPartsWithLocationTypeMismatch;
     }
     return status;
 }
@@ -435,6 +510,16 @@ function logProgress(ctx, message) {
         keysPerLocation: status.keysPerLocation,
         // counters left undefined are not logged
         ...Object.fromEntries(SCAN_ISSUES.map(({ counter, logField }) => [logField, status[counter]])),
+        internalEntriesScanned: status.internalEntriesScanned,
+        mpuPartsScanned: status.mpuPartsScanned,
+        mpuPartsWithKeysNotOnSproxyd: status.mpuPartsWithKeysNotOnSproxyd,
+        mpuPartsKeysPerLocation: status.mpuPartsKeysPerLocation,
+        ...Object.fromEntries(
+            SCAN_ISSUES.filter(({ internalCounter }) => internalCounter).map(({ internalCounter }) => [
+                internalCounter,
+                status[internalCounter],
+            ]),
+        ),
         url: getObjectURL(status.bucketInProgress, status.KeyMarker),
     });
 }
@@ -564,9 +649,7 @@ function raftSessionsToBuckets(ctx, cb) {
                 if (err) {
                     return done(err);
                 }
-                ctx.remainingBuckets = ctx.remainingBuckets.concat(
-                    resp.filter(bucket => !bucket.startsWith('mpuShadowBucket') && bucket !== 'users..bucket'),
-                );
+                ctx.remainingBuckets = ctx.remainingBuckets.concat(resp.filter(bucket => bucket !== 'users..bucket'));
                 return done();
             });
         },
@@ -628,9 +711,9 @@ function parseEntryMetadata(ctx, objectUrl, value, counters) {
 }
 
 /**
- * Run the checks of a metadata blob that apply to any stored entry:
- * report trailing whitespace, and an empty JSON object, counted as
- * scanned
+ * Run the checks of a metadata blob that apply to any stored entry,
+ * including those of internal buckets: report trailing whitespace, and
+ * an empty JSON object, counted as scanned
  *
  * @param {object} ctx - scan context
  * @param {string} objectUrl - URL of the entry
@@ -759,16 +842,15 @@ function normalizeLocations(locations) {
 }
 
 /**
- * Check the locations of an object version, and the existence of its
- * sproxyd keys if enabled
+ * Check the locations of an object version or MPU part, and the
+ * existence of its sproxyd keys if enabled
  *
  * @param {object} ctx - scan context
  * @param {string} objectUrl - URL of the object version
  * @param {Array} mdLocations - locations array from metadata
  * @param {object} counters - names of the scan status counters to
  * update, see OBJECT_COUNTERS. Without a "dupKeys" counter, keys are
- * not checked for duplicates. The "keysPerLocation" and
- * "keysNotOnSproxyd" counters are optional.
+ * not checked for duplicates.
  * @param {function} cb - callback(err): err is only an AbortedError
  * @return {undefined}
  */
@@ -838,15 +920,13 @@ function checkSproxydKeys(ctx, objectUrl, mdLocations, counters, cb) {
             return cb(err);
         }
         status[counters.scanned] += 1;
-        if (counters.keysPerLocation) {
-            const keysPerLocation = status[counters.keysPerLocation];
-            for (const { dataStoreName } of allLocations) {
-                if (dataStoreName) {
-                    keysPerLocation[dataStoreName] = (keysPerLocation[dataStoreName] || 0) + 1;
-                }
+        const keysPerLocation = status[counters.keysPerLocation];
+        for (const { dataStoreName } of allLocations) {
+            if (dataStoreName) {
+                keysPerLocation[dataStoreName] = (keysPerLocation[dataStoreName] || 0) + 1;
             }
         }
-        if (keyNotOnSproxyd && counters.keysNotOnSproxyd) {
+        if (keyNotOnSproxyd) {
             status[counters.keysNotOnSproxyd] += 1;
         }
         if (locationInvalid) {
@@ -954,12 +1034,12 @@ function checkSproxydKeys(ctx, objectUrl, mdLocations, counters, cb) {
 }
 
 /**
- * Tell how the data of an object version is to be checked from its
- * "content-length", reporting a missing or invalid one as broken
- * metadata
+ * Tell how the data of an object version or MPU part is to be checked
+ * from its "content-length", reporting a missing or invalid one as
+ * broken metadata
  *
  * @param {object} ctx - scan context
- * @param {string} objectUrl - URL of the object version
+ * @param {string} objectUrl - URL of the object version or MPU part
  * @param {object} md - parsed metadata, as returned by parseMetadata()
  * @param {object} counters - names of the scan status counters to
  * update, see OBJECT_COUNTERS
@@ -1168,6 +1248,34 @@ function mayHaveTrimmedLocation(md) {
 }
 
 /**
+ * Check an entry of an internal bucket: the checks of its metadata
+ * blob apply to all entries, those of locations to MPU parts only
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - internal bucket name
+ * @param {string} key - entry key
+ * @param {string} value - metadata blob, a valid JSON object
+ * @param {object} md - parsed metadata, as returned by parseMetadata()
+ * @param {function} cb - callback(err): err is only an AbortedError
+ * @return {undefined}
+ */
+function checkInternalEntry(ctx, bucket, key, value, md, cb) {
+    const objectUrl = getObjectURL(bucket, key);
+    if (!checkMetadataBlob(ctx, objectUrl, value, INTERNAL_ENTRY_COUNTERS)) {
+        return process.nextTick(cb);
+    }
+    ctx.status.internalEntriesScanned += 1;
+    if (!isMpuPart(bucket, key) || checkContentLength(ctx, objectUrl, md, MPU_PART_COUNTERS) !== 'locations') {
+        return process.nextTick(cb);
+    }
+    // before md-model-version 3, "partLocations" is a single location
+    // object. It is never trimmed from listings, unlike "location".
+    const { partLocations } = md;
+    const isSingleLocation = partLocations && typeof partLocations === 'object' && !Array.isArray(partLocations);
+    return checkSproxydKeys(ctx, objectUrl, isSingleLocation ? [partLocations] : partLocations, MPU_PART_COUNTERS, cb);
+}
+
+/**
  * Fetch the metadata of an object from bucketd and check it
  *
  * @param {object} ctx - scan context
@@ -1181,6 +1289,8 @@ function mayHaveTrimmedLocation(md) {
  */
 function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
     const objectUrl = getObjectURL(bucket, itemKey);
+    const isInternal = isInternalBucket(bucket);
+    const counters = isInternal ? INTERNAL_ENTRY_COUNTERS : OBJECT_COUNTERS;
     return fetchObjectMetadata(ctx, bucket, itemKey, (err, value) => {
         if (err instanceof AbortedError) {
             return cb(err);
@@ -1190,13 +1300,16 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
                 objectUrl,
                 error: { message: err.message },
             });
-            ctx.status.objectsScanned += 1;
-            ctx.status.objectsErrors += 1;
+            ctx.status[counters.scanned] += 1;
+            ctx.status[counters.errors] += 1;
             return cb();
         }
-        const md = parseEntryMetadata(ctx, objectUrl, value, OBJECT_COUNTERS);
+        const md = parseEntryMetadata(ctx, objectUrl, value, counters);
         if (!md) {
             return cb();
+        }
+        if (isInternal) {
+            return checkInternalEntry(ctx, bucket, itemKey, value, md, cb);
         }
         if (!checkMetadata(ctx, bucket, itemKey, value, md) || getDataCheck(ctx, objectUrl, md) !== 'locations') {
             return cb();
@@ -1213,6 +1326,8 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
 
 function listBucketIter(ctx, bucket, cb) {
     const { config, status, digestsStream } = ctx;
+    const isInternal = isInternalBucket(bucket);
+    const counters = isInternal ? INTERNAL_ENTRY_COUNTERS : OBJECT_COUNTERS;
     const url = getBucketdURL(config.bucketdHostport, {
         Bucket: bucket,
         MaxKeys: config.listingLimit,
@@ -1244,10 +1359,15 @@ function listBucketIter(ctx, bucket, cb) {
                 const objectUrl = getObjectURL(bucket, item.key);
                 let digestKey = item.key;
 
-                const md = parseEntryMetadata(ctx, objectUrl, item.value, OBJECT_COUNTERS);
+                const md = parseEntryMetadata(ctx, objectUrl, item.value, counters);
                 if (!md) {
                     ctx.findDuplicateSproxydKeys.skipVersion();
                     return itemDone();
+                }
+                if (isInternal) {
+                    // not part of the listing digests, as followerDiff
+                    // ignores internal buckets
+                    return checkInternalEntry(ctx, bucket, item.key, item.value, md, checkErr => itemDone(checkErr));
                 }
                 // listing entries whose location may have been trimmed
                 // are checked from their fetched metadata, so that
@@ -1424,6 +1544,12 @@ function listBucket(ctx, bucket, cb) {
     ctx.findDuplicateSproxydKeys = new FindDuplicateSproxydKeys(DUPLICATE_KEYS_WINDOW_SIZE);
 
     logProgress(ctx, 'start scanning bucket');
+    if (isInternalBucket(bucket)) {
+        // the versioning key format does not matter for internal
+        // buckets, as their entries have no versions
+        listBucketKeys(ctx, bucket, cb);
+        return;
+    }
     async.series([done => fetchBucketVFormat(ctx, bucket, done), done => listBucketKeys(ctx, bucket, done)], err =>
         cb(err),
     );
@@ -1538,7 +1664,9 @@ function consumeStdin(ctx, cb) {
  * code of the first kind of issue found, see SCAN_ISSUES
  */
 function getExitCode(scanStatus) {
-    const match = SCAN_ISSUES.find(({ counter }) => scanStatus[counter]);
+    const match = SCAN_ISSUES.find(
+        ({ counter, internalCounter }) => scanStatus[counter] || scanStatus[internalCounter],
+    );
     return match ? match.exitCode : 0;
 }
 

@@ -494,6 +494,16 @@ describe('metadataScan', () => {
                 haveDupVersionIds: 0,
                 haveTrailingWhitespace: 0,
                 errors: 0,
+                internalEntriesScanned: 0,
+                mpuPartsScanned: 0,
+                mpuPartsWithKeysNotOnSproxyd: 0,
+                mpuPartsKeysPerLocation: {},
+                internalEntriesWithTruncatedMetadata: 0,
+                internalEntriesWithMalformedMetadata: 0,
+                internalEntriesWithEmptyMetadata: 0,
+                mpuPartsWithBrokenMetadata: 0,
+                internalEntriesWithTrailingWhitespace: 0,
+                internalEntriesErrors: 0,
                 url: 's3://',
             });
         });
@@ -1782,6 +1792,196 @@ describe('metadataScan', () => {
         });
     });
 
+    describe('MPU shadow buckets', () => {
+        const UPLOAD_ID = '0123456789abcdef0123456789abcdef';
+
+        function partKey(partNumber) {
+            return `${UPLOAD_ID}..|..${String(partNumber).padStart(5, '0')}`;
+        }
+
+        function partMD(sproxydKeys, extra = {}) {
+            return {
+                'md-model-version': 3,
+                'partLocations': locations(sproxydKeys),
+                'content-md5': '0123456789abcdef0123456789abcdef',
+                'content-length': sproxydKeys.length,
+                ...extra,
+            };
+        }
+
+        /**
+         * Create an MPU shadow bucket, deleted after the test
+         *
+         * @param {object} entries - see createBucketWithObjects()
+         * @return {Promise<string>} - bucket name
+         */
+        async function setupShadowBucket(entries) {
+            const bucket = `mpuShadowBucket${uniqueBucketName('metadatascan')}`;
+            createdBuckets.push(bucket);
+            await createBucketWithObjects(bucket, entries);
+            return bucket;
+        }
+
+        it('should scan a shadow bucket without issue', async () => {
+            const [key1, key2, key3, sharedKey] = newSproxydKeys(4);
+            const bucket = await setupShadowBucket({
+                [`overview..|..object..|..${UPLOAD_ID}`]: { id: UPLOAD_ID },
+                [partKey(1)]: partMD([key1]),
+                // copy of a part of an object with several locations
+                [partKey(2)]: partMD([key2, sharedKey]),
+                // copy of an empty object
+                [partKey(3)]: partMD([]),
+                // format before md-model-version 3
+                [partKey(4)]: partMD([key3], { partLocations: locations([key3])[0] }),
+                // duplicate keys of parts are not checked
+                [partKey(5)]: partMD([sharedKey]),
+                // key of a cloud location, not checked
+                [partKey(6)]: partMD(['cloud-key'], {
+                    partLocations: [{ key: 'cloud-key', dataStoreName: 'aws-location', dataStoreType: 'aws_s3' }],
+                }),
+                // not an MPU part stored on sproxyd
+                'externalUploadId..|..00001': { 'content-length': 1 },
+            });
+
+            // MPU parts are still scanned with --mpu-only
+            const { status, exitCode, logs } = await runScan([
+                '--buckets',
+                bucket,
+                '--check-missing-sproxyd-keys',
+                '--mpu-only',
+            ]);
+
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({
+                objectsScanned: 0,
+                objectsSkipped: 0,
+                keysPerLocation: {},
+                internalEntriesScanned: 8,
+                mpuPartsScanned: 6,
+                mpuPartsWithKeysNotOnSproxyd: 1,
+                mpuPartsKeysPerLocation: { 'us-east-1': 5, 'aws-location': 1 },
+            });
+            expect(findLogs(logs, 'completed scan')[0].data).toMatchObject({
+                mpuPartsWithKeysNotOnSproxyd: 1,
+                mpuPartsKeysPerLocation: { 'us-east-1': 5, 'aws-location': 1 },
+            });
+            expect(logs.filter(({ level }) => level === 'error' || level === 'warn')).toEqual([]);
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD')).sort()).toEqual(
+                [key1, key2, sharedKey, key3, sharedKey].map(key => `HEAD /${fakeSproxyd.alias}/${key}`).sort(),
+            );
+        });
+
+        it('should detect issues of sproxyd keys of MPU parts', async () => {
+            const [missingKey, unreadableKey, failingKey] = newSproxydKeys(3);
+            fakeSproxyd.missingKeys.add(missingKey);
+            fakeSproxyd.unreadableKeys.add(unreadableKey);
+            fakeSproxyd.failingKeys.add(failingKey);
+            const bucket = await setupShadowBucket({
+                [partKey(1)]: partMD([missingKey]),
+                [partKey(2)]: partMD([unreadableKey]),
+                [partKey(3)]: partMD([failingKey]),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(101);
+            expect(status).toMatchObject({
+                objectsWithMissingKeys: 0,
+                objectsWithUnreadableKeys: 0,
+                objectsErrors: 0,
+                mpuPartsScanned: 3,
+                mpuPartsWithMissingKeys: 1,
+                mpuPartsWithUnreadableKeys: 1,
+                internalEntriesErrors: 1,
+            });
+            expect(findLogs(logs, 'sproxyd check reported missing key')[0].data).toMatchObject({
+                objectUrl: `s3://${bucket}/${encodeURIComponent(partKey(1))}`,
+                sproxydKey: missingKey,
+            });
+            expect(findLogs(logs, 'completed scan')[0].data).toMatchObject({
+                haveMissingKeys: 0,
+                mpuPartsScanned: 3,
+                mpuPartsWithMissingKeys: 1,
+            });
+        });
+
+        it('should detect MPU parts with broken metadata without checking sproxyd keys', async () => {
+            const bucket = await setupShadowBucket({
+                [partKey(1)]: partMD(newSproxydKeys(1), { partLocations: undefined }),
+                [partKey(2)]: partMD(newSproxydKeys(1), { 'content-length': undefined }),
+                [partKey(3)]: partMD(['not-a-sproxyd-key']),
+                [partKey(4)]: partMD(newSproxydKeys(1)),
+            });
+
+            const { status, exitCode } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(105);
+            expect(status).toMatchObject({
+                objectsWithBrokenMetadata: 0,
+                mpuPartsScanned: 4,
+                mpuPartsWithBrokenMetadata: 3,
+            });
+            expect(status).not.toHaveProperty('mpuPartsWithMissingKeys');
+            expect(fakeSproxyd.requests).toEqual([]);
+        });
+
+        it('should detect entries with invalid metadata', async () => {
+            const overviewKey = `overview..|..object..|..${UPLOAD_ID}`;
+            const bucket = await setupShadowBucket({
+                [overviewKey]: '{"id":"trunc',
+                [partKey(1)]: '{"id":}',
+                [partKey(2)]: '{}',
+                [partKey(3)]: `${JSON.stringify(partMD(newSproxydKeys(1)))}\n`,
+            });
+
+            const { status, exitCode } = await runScan(['--buckets', bucket]);
+
+            expect(exitCode).toBe(108);
+            expect(status).toMatchObject({
+                objectsScanned: 0,
+                objectsWithTruncatedMetadata: 0,
+                objectsWithMalformedMetadata: 0,
+                objectsWithEmptyMetadata: 0,
+                objectsWithTrailingWhitespace: 0,
+                internalEntriesScanned: 4,
+                internalEntriesWithTruncatedMetadata: 1,
+                internalEntriesWithMalformedMetadata: 1,
+                internalEntriesWithEmptyMetadata: 1,
+                internalEntriesWithTrailingWhitespace: 1,
+                mpuPartsScanned: 1,
+            });
+        });
+
+        it('should scan the shadow buckets of --raft-sessions', async () => {
+            const bucket = await setupShadowBucket({ [partKey(1)]: partMD(newSproxydKeys(1)) });
+
+            const { logs } = await runScan(['--raft-sessions', await getBucketRaftSession(bucket)]);
+
+            expect(getScannedBuckets(logs)).toContain(bucket);
+        });
+
+        it('should scan the entries given with --keys-from-stdin', async () => {
+            const [missingKey] = newSproxydKeys(1);
+            fakeSproxyd.missingKeys.add(missingKey);
+            const bucket = await setupShadowBucket({ [partKey(1)]: partMD([missingKey]) });
+            const stdin = Readable.from([1, 2].map(n => `${JSON.stringify({ bucket, key: partKey(n) })}\n`));
+
+            const { status, exitCode } = await runScan(['--keys-from-stdin', '--check-missing-sproxyd-keys'], {
+                stdin,
+            });
+
+            expect(exitCode).toBe(101);
+            expect(status).toMatchObject({
+                objectsScanned: 0,
+                objectsErrors: 0,
+                internalEntriesScanned: 2,
+                internalEntriesErrors: 1,
+                mpuPartsScanned: 1,
+                mpuPartsWithMissingKeys: 1,
+            });
+        });
+    });
+
     describe('listing digests', () => {
         let tmpDir;
         let digestsDir;
@@ -1877,9 +2077,14 @@ describe('metadataScan', () => {
                 object: md.other,
             });
 
+            // entries of internal buckets are not included
+            const shadowBucket = `mpuShadowBucket${bucket1}`;
+            createdBuckets.push(shadowBucket);
+            await createBucketWithObjects(shadowBucket, { overview: { id: 'uploadId' } });
+
             const { exitCode } = await runScan([
                 '--buckets',
-                `${bucket1},${bucket2}`,
+                `${bucket1},${shadowBucket},${bucket2}`,
                 '--listing-digests-output-dir',
                 digestsDir,
                 '--listing-digests-block-size',
