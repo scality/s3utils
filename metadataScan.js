@@ -112,8 +112,8 @@ const SCAN_ISSUES = [
         internalCounter: 'mpuPartsWithBrokenMetadata',
         exitCode: 105,
         description:
-            'objects or MPU parts with broken metadata (missing or invalid content-length, ' +
-            'invalid location, or invalid sproxyd key)',
+            'objects or MPU parts with broken metadata ' +
+            '(missing or invalid content-length, location or sproxyd key)',
     },
     {
         counter: 'objectsWithVersionWithoutMaster',
@@ -280,6 +280,12 @@ The script can also be used to generate block digests from the listing
 results as seen by the leader, for the purpose of finding
 discrepancies between raft members, that can be caused by bugs like
 S3C-5739.
+
+The entries of internal buckets are not finished objects, so only some
+checks apply to them, and they are counted apart: checks 2 to 4 for all
+entries of "mpuShadowBucket<bucket>" buckets and "users..bucket", and
+the checks of locations and sproxyd keys, except their uniqueness, for
+MPU parts.
 
 The versioning key format of each scanned bucket is fetched from the
 admin API of the leader of its raft session, at the address reported
