@@ -649,7 +649,7 @@ function raftSessionsToBuckets(ctx, cb) {
                 if (err) {
                     return done(err);
                 }
-                ctx.remainingBuckets = ctx.remainingBuckets.concat(resp.filter(bucket => bucket !== 'users..bucket'));
+                ctx.remainingBuckets = ctx.remainingBuckets.concat(resp);
                 return done();
             });
         },
