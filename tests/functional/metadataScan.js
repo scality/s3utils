@@ -249,7 +249,7 @@ describe('metadataScan', () => {
             const lastStatusLogs = findLogs(logs, 'last status');
             expect(lastStatusLogs).toHaveLength(1);
             expect(messages.indexOf('last status')).toBeGreaterThan(stoppingIndex);
-            expect(lastStatusLogs[0].data.errors).toBe(0);
+            expect(lastStatusLogs[0].data.issues).toEqual({});
             return lastStatusLogs[0].data;
         }
 
@@ -283,7 +283,7 @@ describe('metadataScan', () => {
             expect(logsAfterReject).toEqual([]);
             expect(stdin.listenerCount('data')).toBe(0);
             const lastStatus = expectStoppedCleanly(logs);
-            expect(lastStatus.scanned).toBe(1);
+            expect(lastStatus.scanned.objects).toBe(1);
             // not interrupted by a process signal
             expect(findLogs(logs, 'stopping execution')[0].data.reason).toBeUndefined();
         });
@@ -344,7 +344,7 @@ describe('metadataScan', () => {
             expect(headRequests.length).toBeLessThanOrEqual(2);
             expect(getScannedBuckets(logs)).toEqual([bucket1]);
             const lastStatus = expectStoppedCleanly(logs);
-            expect(lastStatus.scanned).toBe(0);
+            expect(lastStatus.scanned.objects).toBe(0);
             // the last status keeps the position where the scan stopped
             expect(lastStatus.url).toBe(`s3://${bucket1}`);
         });
@@ -375,7 +375,7 @@ describe('metadataScan', () => {
             expect(headRequests.length).toBeLessThanOrEqual(2);
             expect(stdin.listenerCount('data')).toBe(0);
             const lastStatus = expectStoppedCleanly(logs);
-            expect(lastStatus.scanned).toBe(0);
+            expect(lastStatus.scanned.objects).toBe(0);
         });
     });
 
@@ -472,38 +472,14 @@ describe('metadataScan', () => {
             expect(logs.filter(entry => entry.level === 'error')).toEqual([]);
             const summary = findLogs(logs, 'completed scan');
             expect(summary).toHaveLength(1);
-            // sproxyd keys were not checked: no "haveMissingKeys",
-            // "haveUnreadableKeys" nor "haveUnresolvedLocations" field
             expect(summary[0].data).toEqual({
-                skipped: 0,
-                scanned: 4,
-                haveKeysNotOnSproxyd: 0,
+                scanned: { objects: 4, internalEntries: 0, mpuParts: 0 },
+                skipped: { objects: 0 },
+                withKeysNotOnSproxyd: { objects: 0, mpuParts: 0 },
                 // key3 is counted once, and key2 of the PHD is not
-                keysPerLocation: { 'us-east-1': 3 },
-                haveTruncatedMetadata: 0,
-                haveMalformedMetadata: 0,
-                haveDupKeys: 0,
-                haveEmptyMetadata: 0,
-                haveInfiniteVersionIdStub: 0,
-                haveBrokenMetadata: 0,
-                haveVersionWithoutMaster: 0,
-                haveMasterWithoutVersion: 0,
-                haveMasterNotLatest: 0,
-                haveNullMasterAndNullKey: 0,
-                haveNonVersionedMasterAndVersions: 0,
-                haveDupVersionIds: 0,
-                haveTrailingWhitespace: 0,
-                errors: 0,
-                internalEntriesScanned: 0,
-                mpuPartsScanned: 0,
-                mpuPartsWithKeysNotOnSproxyd: 0,
-                mpuPartsKeysPerLocation: {},
-                internalEntriesWithTruncatedMetadata: 0,
-                internalEntriesWithMalformedMetadata: 0,
-                internalEntriesWithEmptyMetadata: 0,
-                mpuPartsWithBrokenMetadata: 0,
-                internalEntriesWithTrailingWhitespace: 0,
-                internalEntriesErrors: 0,
+                keysPerLocation: { objects: { 'us-east-1': 3 }, mpuParts: {} },
+                checkMissingSproxydKeys: false,
+                issues: {},
                 url: 's3://',
             });
         });
@@ -660,9 +636,8 @@ describe('metadataScan', () => {
             );
             const summary = findLogs(logs, 'completed scan');
             expect(summary).toHaveLength(1);
-            expect(summary[0].data).toMatchObject({
-                haveTruncatedMetadata: 2,
-                haveMalformedMetadata: 2,
+            expect(summary[0].data.issues).toEqual({
+                objects: { truncatedMetadata: 2, malformedMetadata: 2 },
             });
         });
 
@@ -1453,10 +1428,7 @@ describe('metadataScan', () => {
             expect(findLogs(logs, 'sproxyd check returned HTTP error')).toHaveLength(0);
             const summary = findLogs(logs, 'completed scan');
             expect(summary).toHaveLength(1);
-            expect(summary[0].data).toMatchObject({
-                haveUnreadableKeys: 2,
-                errors: 0,
-            });
+            expect(summary[0].data.issues).toEqual({ objects: { unreadableKeys: 2 } });
         });
 
         it('should count an object both with missing keys and with unreadable keys', async () => {
@@ -1856,14 +1828,14 @@ describe('metadataScan', () => {
                 objectsScanned: 0,
                 objectsSkipped: 0,
                 keysPerLocation: {},
-                internalEntriesScanned: 8,
+                internalEntriesScanned: 2,
                 mpuPartsScanned: 6,
                 mpuPartsWithKeysNotOnSproxyd: 1,
                 mpuPartsKeysPerLocation: { 'us-east-1': 5, 'aws-location': 1 },
             });
             expect(findLogs(logs, 'completed scan')[0].data).toMatchObject({
-                mpuPartsWithKeysNotOnSproxyd: 1,
-                mpuPartsKeysPerLocation: { 'us-east-1': 5, 'aws-location': 1 },
+                withKeysNotOnSproxyd: { objects: 0, mpuParts: 1 },
+                keysPerLocation: { objects: {}, mpuParts: { 'us-east-1': 5, 'aws-location': 1 } },
             });
             expect(logs.filter(({ level }) => level === 'error' || level === 'warn')).toEqual([]);
             expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD')).sort()).toEqual(
@@ -1892,16 +1864,18 @@ describe('metadataScan', () => {
                 mpuPartsScanned: 3,
                 mpuPartsWithMissingKeys: 1,
                 mpuPartsWithUnreadableKeys: 1,
-                internalEntriesErrors: 1,
+                mpuPartsErrors: 1,
             });
             expect(findLogs(logs, 'sproxyd check reported missing key')[0].data).toMatchObject({
                 objectUrl: `s3://${bucket}/${encodeURIComponent(partKey(1))}`,
                 sproxydKey: missingKey,
             });
             expect(findLogs(logs, 'completed scan')[0].data).toMatchObject({
-                haveMissingKeys: 0,
-                mpuPartsScanned: 3,
-                mpuPartsWithMissingKeys: 1,
+                scanned: { objects: 0, internalEntries: 0, mpuParts: 3 },
+                checkMissingSproxydKeys: true,
+                issues: {
+                    mpuParts: { missingKeys: 1, unreadableKeys: 1, errors: 1 },
+                },
             });
         });
 
@@ -1943,12 +1917,12 @@ describe('metadataScan', () => {
                 objectsWithMalformedMetadata: 0,
                 objectsWithEmptyMetadata: 0,
                 objectsWithTrailingWhitespace: 0,
-                internalEntriesScanned: 4,
+                internalEntriesScanned: 1,
                 internalEntriesWithTruncatedMetadata: 1,
-                internalEntriesWithMalformedMetadata: 1,
-                internalEntriesWithEmptyMetadata: 1,
-                internalEntriesWithTrailingWhitespace: 1,
-                mpuPartsScanned: 1,
+                mpuPartsScanned: 3,
+                mpuPartsWithMalformedMetadata: 1,
+                mpuPartsWithEmptyMetadata: 1,
+                mpuPartsWithTrailingWhitespace: 1,
             });
         });
 
@@ -1974,9 +1948,9 @@ describe('metadataScan', () => {
             expect(status).toMatchObject({
                 objectsScanned: 0,
                 objectsErrors: 0,
-                internalEntriesScanned: 2,
-                internalEntriesErrors: 1,
-                mpuPartsScanned: 1,
+                internalEntriesScanned: 0,
+                mpuPartsScanned: 2,
+                mpuPartsErrors: 1,
                 mpuPartsWithMissingKeys: 1,
             });
         });

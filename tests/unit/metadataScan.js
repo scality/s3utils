@@ -171,25 +171,119 @@ describe('metadataScan — summary line emits errors count (S3UTILS-236)', () =>
 
         logProgress(ctx, 'completed scan');
 
-        expect(ctx.log.info).toHaveBeenCalledWith('completed scan', expect.objectContaining({
-            scanned: 59011,
-            errors: 27152,
-        }));
+        expect(ctx.log.info).toHaveBeenCalledWith(
+            'completed scan',
+            expect.objectContaining({
+                scanned: { objects: 59011, internalEntries: 0, mpuParts: 0 },
+                issues: { objects: { errors: 27152 } },
+            }),
+        );
     });
 
-    test('should emit errors: 0 (key present, not undefined) when no errors have been counted', () => {
-        // A clean scan should still emit `errors: 0` in the summary. If the
-        // read were misspelled, the value would be undefined and the key
-        // would vanish from the output entirely — so we first assert the
-        // key is present, then assert the value is 0.
+    test('should emit empty issues when no issue has been counted', () => {
         ctx.status.objectsScanned = 100;
-        ctx.status.objectsErrors = 0;
+
+        logProgress(ctx, 'completed scan');
+
+        expect(ctx.log.info.mock.calls[0][1].issues).toEqual({});
+    });
+
+    test('should emit all non-zero issue counters', () => {
+        // Counters equal to 0 are not logged, so a misspelled counter
+        // would go unnoticed: check that each of them is logged.
+        const count = (prefix, names) => {
+            for (const name of names) {
+                expect(ctx.status[`${prefix}${name}`]).toBe(0);
+                ctx.status[`${prefix}${name}`] = 1;
+            }
+        };
+        ctx.config = { checkMissingSproxydKeys: true, locationConfigFile: 'locationConfig.json' };
+        ctx.status = createScanStatus(ctx.config);
+        count('objects', [
+            'WithMissingKeys',
+            'WithUnreadableKeys',
+            'WithTruncatedMetadata',
+            'WithMalformedMetadata',
+            'WithDupKeys',
+            'WithEmptyMetadata',
+            'WithInfiniteVersionIdStub',
+            'WithBrokenMetadata',
+            'WithVersionWithoutMaster',
+            'WithMasterWithoutVersion',
+            'WithMasterNotLatest',
+            'WithNullMasterAndNullKey',
+            'WithNonVersionedMasterAndVersions',
+            'WithDupVersionIds',
+            'WithTrailingWhitespace',
+            'WithUnresolvedLocations',
+            'WithLocationTypeMismatch',
+            'Errors',
+        ]);
+        count('internalEntries', [
+            'WithTruncatedMetadata',
+            'WithMalformedMetadata',
+            'WithEmptyMetadata',
+            'WithTrailingWhitespace',
+            'Errors',
+        ]);
+        count('mpuParts', [
+            'WithTruncatedMetadata',
+            'WithMalformedMetadata',
+            'WithEmptyMetadata',
+            'WithTrailingWhitespace',
+            'Errors',
+            'WithMissingKeys',
+            'WithUnreadableKeys',
+            'WithBrokenMetadata',
+            'WithUnresolvedLocations',
+            'WithLocationTypeMismatch',
+        ]);
 
         logProgress(ctx, 'completed scan');
 
         const emitted = ctx.log.info.mock.calls[0][1];
-        expect('errors' in emitted).toBe(true);
-        expect(emitted.errors).toBe(0);
+        expect(emitted.checkMissingSproxydKeys).toBe(true);
+        expect(emitted.issues).toEqual({
+            objects: {
+                missingKeys: 1,
+                unreadableKeys: 1,
+                truncatedMetadata: 1,
+                malformedMetadata: 1,
+                dupKeys: 1,
+                emptyMetadata: 1,
+                infiniteVersionIdStub: 1,
+                brokenMetadata: 1,
+                versionWithoutMaster: 1,
+                masterWithoutVersion: 1,
+                masterNotLatest: 1,
+                nullMasterAndNullKey: 1,
+                nonVersionedMasterAndVersions: 1,
+                dupVersionIds: 1,
+                trailingWhitespace: 1,
+                unresolvedLocations: 1,
+                locationTypeMismatch: 1,
+                errors: 1,
+            },
+            internalEntries: {
+                truncatedMetadata: 1,
+                malformedMetadata: 1,
+                emptyMetadata: 1,
+                trailingWhitespace: 1,
+                errors: 1,
+            },
+            mpuParts: {
+                truncatedMetadata: 1,
+                malformedMetadata: 1,
+                emptyMetadata: 1,
+                trailingWhitespace: 1,
+                errors: 1,
+                missingKeys: 1,
+                unreadableKeys: 1,
+                brokenMetadata: 1,
+                unresolvedLocations: 1,
+                locationTypeMismatch: 1,
+            },
+        });
     });
 });
 
