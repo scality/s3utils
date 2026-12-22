@@ -5,6 +5,7 @@ const UPLOAD_ID = '1294a62d104c4858ba114207346d45a1';
 describe('internalBuckets', () => {
     test.each([
         ['mpuShadowBucketfoo', true],
+        ['users..bucket', true],
         ['foo', false],
         ['foo-mpuShadowBucket', false],
     ])('isInternalBucket(%j) should return %j', (bucket, expected) => {
