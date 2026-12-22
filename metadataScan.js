@@ -165,6 +165,26 @@ const SCAN_ISSUES = [
     },
 ];
 
+/**
+ * Scan status counters updated by the checks of the versions of objects
+ */
+const OBJECT_COUNTERS = {
+    scanned: 'objectsScanned',
+    truncatedMetadata: 'objectsWithTruncatedMetadata',
+    malformedMetadata: 'objectsWithMalformedMetadata',
+    emptyMetadata: 'objectsWithEmptyMetadata',
+    trailingWhitespace: 'objectsWithTrailingWhitespace',
+    keysPerLocation: 'keysPerLocation',
+    keysNotOnSproxyd: 'objectsWithKeysNotOnSproxyd',
+    brokenMetadata: 'objectsWithBrokenMetadata',
+    locationTypeMismatch: 'objectsWithLocationTypeMismatch',
+    missingKeys: 'objectsWithMissingKeys',
+    unreadableKeys: 'objectsWithUnreadableKeys',
+    unresolvedLocations: 'objectsWithUnresolvedLocations',
+    errors: 'objectsErrors',
+    dupKeys: 'objectsWithDupKeys',
+};
+
 // usage text documenting the exit codes, in order of precedence for
 // the codes of a completed scan, generated from SCAN_ISSUES
 const EXIT_CODES_USAGE = [
@@ -581,48 +601,62 @@ function fetchObjectMetadata(ctx, bucket, objectKey, cb) {
 }
 
 /**
- * Report an object version whose metadata could not be parsed as a
- * JSON object, counted as scanned and as having truncated or
- * malformed metadata
+ * Parse the metadata blob of a stored entry, reporting it if it is
+ * truncated or malformed, counted as scanned
  *
  * @param {object} ctx - scan context
- * @param {string} objectUrl - URL of the object version
+ * @param {string} objectUrl - URL of the entry
  * @param {string} value - metadata blob
- * @param {object} parseResult - { error, truncated } as returned by
- * parseMetadata()
- * @return {undefined}
+ * @param {object} counters - names of the scan status counters to
+ * update, see OBJECT_COUNTERS
+ * @return {object|null} - parsed metadata, or null if reported
  */
-function reportMetadataParseError(ctx, objectUrl, value, { error, truncated }) {
+function parseEntryMetadata(ctx, objectUrl, value, counters) {
     const { log, status } = ctx;
+    const { md, error, truncated } = parseMetadata(value);
+    if (!error) {
+        return md;
+    }
     log.error(truncated ? 'object with truncated metadata found' : 'object with malformed metadata found', {
         objectUrl,
         metadataSize: Buffer.byteLength(value),
         error: { message: error.message },
     });
-    status.objectsScanned += 1;
-    if (truncated) {
-        status.objectsWithTruncatedMetadata += 1;
-    } else {
-        status.objectsWithMalformedMetadata += 1;
-    }
+    status[counters.scanned] += 1;
+    status[truncated ? counters.truncatedMetadata : counters.malformedMetadata] += 1;
+    return null;
 }
 
 /**
- * Report an object version whose metadata has whitespace after its
- * JSON object, if it does: the object is otherwise scanned normally
+ * Run the checks of a metadata blob that apply to any stored entry:
+ * report trailing whitespace, and an empty JSON object, counted as
+ * scanned
  *
  * @param {object} ctx - scan context
- * @param {string} objectUrl - URL of the object version
+ * @param {string} objectUrl - URL of the entry
  * @param {string} value - metadata blob, a valid JSON object
- * @return {undefined}
+ * @param {object} counters - names of the scan status counters to
+ * update, see OBJECT_COUNTERS
+ * @return {boolean} - true if the entry is to be checked further,
+ * false if its metadata is empty
  */
-function reportTrailingWhitespace(ctx, objectUrl, value) {
+function checkMetadataBlob(ctx, objectUrl, value, counters) {
+    const { log, status } = ctx;
     if (hasTrailingWhitespace(value)) {
-        ctx.log.error('object with trailing whitespace in metadata found', {
+        log.error('object with trailing whitespace in metadata found', {
             objectUrl,
         });
-        ctx.status.objectsWithTrailingWhitespace += 1;
+        status[counters.trailingWhitespace] += 1;
     }
+    if (value === '{}') {
+        log.error('object with empty metadata found', {
+            objectUrl,
+        });
+        status[counters.scanned] += 1;
+        status[counters.emptyMetadata] += 1;
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -692,13 +726,7 @@ function reportDupVersionIds(ctx, bucket, key, value, md) {
  */
 function checkMetadata(ctx, bucket, key, value, md) {
     const objectUrl = getObjectURL(bucket, key);
-    reportTrailingWhitespace(ctx, objectUrl, value);
-    if (value === '{}') {
-        ctx.log.error('object with empty metadata found', {
-            objectUrl,
-        });
-        ctx.status.objectsScanned += 1;
-        ctx.status.objectsWithEmptyMetadata += 1;
+    if (!checkMetadataBlob(ctx, objectUrl, value, OBJECT_COUNTERS)) {
         return false;
     }
     if (isInfiniteVersionIdStub(md)) {
@@ -730,9 +758,28 @@ function normalizeLocations(locations) {
     return locations.map(loc => (typeof loc === 'string' ? { key: loc, dataStoreName: 'sproxyd' } : loc));
 }
 
-function checkSproxydKeys(ctx, objectUrl, mdLocations, cb) {
+/**
+ * Check the locations of an object version, and the existence of its
+ * sproxyd keys if enabled
+ *
+ * @param {object} ctx - scan context
+ * @param {string} objectUrl - URL of the object version
+ * @param {Array} mdLocations - locations array from metadata
+ * @param {object} counters - names of the scan status counters to
+ * update, see OBJECT_COUNTERS. Without a "dupKeys" counter, keys are
+ * not checked for duplicates. The "keysPerLocation" and
+ * "keysNotOnSproxyd" counters are optional.
+ * @param {function} cb - callback(err): err is only an AbortedError
+ * @return {undefined}
+ */
+function checkSproxydKeys(ctx, objectUrl, mdLocations, counters, cb) {
     const { config, log, status } = ctx;
-    if (!validateLocations(objectUrl, mdLocations, status, ctx.findDuplicateSproxydKeys)) {
+    if (!validateLocations(objectUrl, mdLocations)) {
+        status[counters.scanned] += 1;
+        status[counters.brokenMetadata] += 1;
+        if (counters.dupKeys) {
+            ctx.findDuplicateSproxydKeys.skipVersion();
+        }
         return process.nextTick(cb);
     }
     const allLocations = normalizeLocations(mdLocations);
@@ -790,44 +837,49 @@ function checkSproxydKeys(ctx, objectUrl, mdLocations, cb) {
             // only an AbortedError is passed here
             return cb(err);
         }
-        status.objectsScanned += 1;
-        for (const { dataStoreName } of allLocations) {
-            if (dataStoreName) {
-                status.keysPerLocation[dataStoreName] = (status.keysPerLocation[dataStoreName] || 0) + 1;
+        status[counters.scanned] += 1;
+        if (counters.keysPerLocation) {
+            const keysPerLocation = status[counters.keysPerLocation];
+            for (const { dataStoreName } of allLocations) {
+                if (dataStoreName) {
+                    keysPerLocation[dataStoreName] = (keysPerLocation[dataStoreName] || 0) + 1;
+                }
             }
         }
-        if (keyNotOnSproxyd) {
-            status.objectsWithKeysNotOnSproxyd += 1;
+        if (keyNotOnSproxyd && counters.keysNotOnSproxyd) {
+            status[counters.keysNotOnSproxyd] += 1;
         }
         if (locationInvalid) {
-            status.objectsWithBrokenMetadata += 1;
+            status[counters.brokenMetadata] += 1;
         }
         if (locationTypeMismatch) {
-            status.objectsWithLocationTypeMismatch += 1;
+            status[counters.locationTypeMismatch] += 1;
         }
         // an object can be counted in several counters
         if (keyMissing) {
-            status.objectsWithMissingKeys += 1;
+            status[counters.missingKeys] += 1;
         }
         if (keyUnreadable) {
-            status.objectsWithUnreadableKeys += 1;
+            status[counters.unreadableKeys] += 1;
         }
         if (locationUnresolved) {
-            status.objectsWithUnresolvedLocations += 1;
+            status[counters.unresolvedLocations] += 1;
         }
         if (keyError) {
-            status.objectsErrors += 1;
+            status[counters.errors] += 1;
         }
         if (dupKey) {
-            status.objectsWithDupKeys += 1;
+            status[counters.dupKeys] += 1;
         }
         return cb();
     };
 
-    const dupInfo = ctx.findDuplicateSproxydKeys.insertVersion(
-        objectUrl,
-        locations.map(loc => loc.key),
-    );
+    const dupInfo =
+        counters.dupKeys &&
+        ctx.findDuplicateSproxydKeys.insertVersion(
+            objectUrl,
+            locations.map(loc => loc.key),
+        );
     if (dupInfo) {
         log.error('duplicate sproxyd key found', {
             objectUrl,
@@ -902,6 +954,39 @@ function checkSproxydKeys(ctx, objectUrl, mdLocations, cb) {
 }
 
 /**
+ * Tell how the data of an object version is to be checked from its
+ * "content-length", reporting a missing or invalid one as broken
+ * metadata
+ *
+ * @param {object} ctx - scan context
+ * @param {string} objectUrl - URL of the object version
+ * @param {object} md - parsed metadata, as returned by parseMetadata()
+ * @param {object} counters - names of the scan status counters to
+ * update, see OBJECT_COUNTERS
+ * @return {string} - "skip" if reported, "empty" or "locations", see
+ * getDataCheck()
+ */
+function checkContentLength(ctx, objectUrl, md, counters) {
+    const contentLength = md['content-length'];
+    if (!Number.isInteger(contentLength) || contentLength < 0) {
+        ctx.log.error(
+            contentLength === undefined
+                ? 'object with missing content-length found'
+                : 'object with invalid content-length found',
+            { objectUrl, contentLength },
+        );
+        ctx.status[counters.scanned] += 1;
+        ctx.status[counters.brokenMetadata] += 1;
+        return 'skip';
+    }
+    if (contentLength === 0) {
+        ctx.status[counters.scanned] += 1;
+        return 'empty';
+    }
+    return 'locations';
+}
+
+/**
  * Tell how the data of an object version is to be checked, counting
  * objects whose locations are not to be checked, and reporting a
  * missing or invalid "content-length" as broken metadata
@@ -926,23 +1011,7 @@ function getDataCheck(ctx, objectUrl, md) {
         ctx.status.objectsSkipped += 1;
         return 'skip';
     }
-    const contentLength = md['content-length'];
-    if (!Number.isInteger(contentLength) || contentLength < 0) {
-        ctx.log.error(
-            contentLength === undefined
-                ? 'object with missing content-length found'
-                : 'object with invalid content-length found',
-            { objectUrl, contentLength },
-        );
-        ctx.status.objectsScanned += 1;
-        ctx.status.objectsWithBrokenMetadata += 1;
-        return 'skip';
-    }
-    if (contentLength === 0) {
-        ctx.status.objectsScanned += 1;
-        return 'empty';
-    }
-    return 'locations';
+    return checkContentLength(ctx, objectUrl, md, OBJECT_COUNTERS);
 }
 
 /**
@@ -1125,17 +1194,15 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
             ctx.status.objectsErrors += 1;
             return cb();
         }
-        const parseResult = parseMetadata(value);
-        if (parseResult.error) {
-            reportMetadataParseError(ctx, objectUrl, value, parseResult);
+        const md = parseEntryMetadata(ctx, objectUrl, value, OBJECT_COUNTERS);
+        if (!md) {
             return cb();
         }
-        const { md } = parseResult;
         if (!checkMetadata(ctx, bucket, itemKey, value, md) || getDataCheck(ctx, objectUrl, md) !== 'locations') {
             return cb();
         }
         const locations = md.location;
-        return checkSproxydKeys(ctx, objectUrl, locations, checkErr => {
+        return checkSproxydKeys(ctx, objectUrl, locations, OBJECT_COUNTERS, checkErr => {
             if (checkErr) {
                 return cb(checkErr);
             }
@@ -1177,13 +1244,11 @@ function listBucketIter(ctx, bucket, cb) {
                 const objectUrl = getObjectURL(bucket, item.key);
                 let digestKey = item.key;
 
-                const parseResult = parseMetadata(item.value);
-                if (parseResult.error) {
-                    reportMetadataParseError(ctx, objectUrl, item.value, parseResult);
+                const md = parseEntryMetadata(ctx, objectUrl, item.value, OBJECT_COUNTERS);
+                if (!md) {
                     ctx.findDuplicateSproxydKeys.skipVersion();
                     return itemDone();
                 }
-                const { md } = parseResult;
                 // listing entries whose location may have been trimmed
                 // are checked from their fetched metadata, so that
                 // issues are reported once. Their version ID is still
@@ -1262,7 +1327,7 @@ function listBucketIter(ctx, bucket, cb) {
                     break;
                 }
 
-                return checkSproxydKeys(ctx, objectUrl, md.location, checkErr => {
+                return checkSproxydKeys(ctx, objectUrl, md.location, OBJECT_COUNTERS, checkErr => {
                     if (checkErr) {
                         return itemDone(checkErr);
                     }
