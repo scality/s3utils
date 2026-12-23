@@ -97,75 +97,47 @@ describe('metadataScan', () => {
             dataStoreType: 'scality',
             dataStoreETag: '1:35bf6d36c0c721deceda5d15fa642a19',
         };
-        let status;
-        let findDuplicateSproxydKeys;
-
-        beforeEach(() => {
-            status = { objectsScanned: 0, objectsWithBrokenMetadata: 0 };
-            findDuplicateSproxydKeys = { skipVersion: jest.fn() };
-        });
 
         test('should return true for valid locations array', () => {
-            const result = validateLocations('s3://bucket/key', [key1], status, findDuplicateSproxydKeys);
+            const result = validateLocations('s3://bucket/key', [key1]);
 
             expect(result).toEqual(true);
-            expect(status.objectsScanned).toEqual(0);
-            expect(status.objectsWithBrokenMetadata).toEqual(0);
-            expect(findDuplicateSproxydKeys.skipVersion).not.toHaveBeenCalled();
         });
 
         test('should return true for multiple valid locations', () => {
-            const result = validateLocations('s3://bucket/valid-key', [key1, key2], status, findDuplicateSproxydKeys);
+            const result = validateLocations('s3://bucket/valid-key', [key1, key2]);
 
             expect(result).toEqual(true);
-            expect(status.objectsScanned).toEqual(0);
-            expect(status.objectsWithBrokenMetadata).toEqual(0);
-            expect(findDuplicateSproxydKeys.skipVersion).not.toHaveBeenCalled();
         });
 
         test('should return false for undefined locations', () => {
-            const result = validateLocations('s3://bucket/broken-key', undefined, status, findDuplicateSproxydKeys);
+            const result = validateLocations('s3://bucket/broken-key', undefined);
 
             expect(result).toEqual(false);
-            expect(status.objectsScanned).toEqual(1);
-            expect(status.objectsWithBrokenMetadata).toEqual(1);
-            expect(findDuplicateSproxydKeys.skipVersion).toHaveBeenCalledTimes(1);
         });
 
         test('should return false for null locations', () => {
-            const result = validateLocations('s3://bucket/null-key', null, status, findDuplicateSproxydKeys);
+            const result = validateLocations('s3://bucket/null-key', null);
 
             expect(result).toEqual(false);
-            expect(status.objectsScanned).toEqual(1);
-            expect(status.objectsWithBrokenMetadata).toEqual(1);
-            expect(findDuplicateSproxydKeys.skipVersion).toHaveBeenCalledTimes(1);
         });
 
         test('should return false for empty array locations', () => {
-            const result = validateLocations('s3://bucket/empty-key', [], status, findDuplicateSproxydKeys);
+            const result = validateLocations('s3://bucket/empty-key', []);
 
             expect(result).toEqual(false);
-            expect(status.objectsScanned).toEqual(1);
-            expect(status.objectsWithBrokenMetadata).toEqual(1);
-            expect(findDuplicateSproxydKeys.skipVersion).toHaveBeenCalledTimes(1);
         });
 
         test('should return false for non-array locations', () => {
-            const result = validateLocations('s3://bucket/string-key', 'not-an-array', status, findDuplicateSproxydKeys);
+            const result = validateLocations('s3://bucket/string-key', 'not-an-array');
 
             expect(result).toEqual(false);
-            expect(status.objectsScanned).toEqual(1);
-            expect(status.objectsWithBrokenMetadata).toEqual(1);
-            expect(findDuplicateSproxydKeys.skipVersion).toHaveBeenCalledTimes(1);
         });
 
         test('should return false for object instead of array', () => {
-            const result = validateLocations('s3://bucket/object-key', { key: 'sproxyd-key' }, status, findDuplicateSproxydKeys);
+            const result = validateLocations('s3://bucket/object-key', { key: 'sproxyd-key' });
 
             expect(result).toEqual(false);
-            expect(status.objectsScanned).toEqual(1);
-            expect(status.objectsWithBrokenMetadata).toEqual(1);
-            expect(findDuplicateSproxydKeys.skipVersion).toHaveBeenCalledTimes(1);
         });
     });
 });

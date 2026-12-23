@@ -479,6 +479,28 @@ enable it), and enabled by default when invoked as
 `verifyBucketSproxydKeys.js` (see **NO_MISSING_KEY_CHECK** to disable
 it).
 
+## Internal buckets
+
+The scan of raft sessions includes the internal buckets
+`mpuShadowBucket<bucket>`, holding the MPUs in progress of a bucket,
+and `users..bucket`, holding the buckets of each account. With
+`--buckets`, they are only scanned if explicitly listed.
+
+Their entries are not finished objects, so they are counted apart, in
+the fields starting with **internalEntries** and **mpuParts**:
+
+- all entries must be valid, non-empty JSON objects, without
+  whitespace after them
+
+- the locations of MPU parts (`partLocations`) are checked like those
+  of objects, including the existence of their sproxyd keys with
+  `--check-missing-sproxyd-keys`, but not for duplicate keys
+
+Issues found in internal buckets have the same log messages and exit
+codes as those of objects. Their entries are not part of the listing
+digests. Internal buckets are still fully scanned with `--mpu-only`,
+which only skips the location checks of non-MPU objects.
+
 ## Locations
 
 Each key of an object belongs to the location named by the
@@ -486,7 +508,8 @@ Each key of an object belongs to the location named by the
 location for entries stored as a bare key string. Keys of locations
 not stored on sproxyd, e.g. cloud locations, are neither checked on
 the RING nor compared for duplicates, and the
-objects that have such keys are counted in **haveKeysNotOnSproxyd**.
+objects that have such keys are counted in **haveKeysNotOnSproxyd**,
+and MPU parts in **mpuPartsWithKeysNotOnSproxyd**.
 
 With `--location-config-file` (or `LOCATION_CONFIG_FILE`), the
 locations are taken from the given location configuration file, as
@@ -570,7 +593,9 @@ Options:
   --listing-limit <number>, LISTING_LIMIT=<number>
       number of keys to list per listing request (default: 1000)
   --[no-]mpu-only, MPU_ONLY=<bool>
-      only scan objects uploaded with multipart upload method
+      skip the location checks of objects not uploaded with the multipart upload
+      method: only their metadata is checked. Internal buckets are still fully
+      scanned, including the parts of incomplete multipart uploads
   --[no-]check-missing-sproxyd-keys, CHECK_MISSING_SPROXYD_KEYS=<bool>
       also check that all sproxyd keys referenced by objects exist on the RING:
       this sends a request to sproxyd for every key, which makes the scan
@@ -596,21 +621,21 @@ log line gives all the counters.
   1
       scan failed
   101
-      found objects with missing sproxyd keys
+      found objects or MPU parts with missing sproxyd keys
   106
-      found objects with sproxyd keys unreadable by the RING (HTTP 422)
+      found objects or MPU parts with sproxyd keys unreadable by the RING (HTTP 422)
   108
-      found objects with truncated metadata (valid JSON up to its end)
+      found objects or internal entries with truncated metadata (valid JSON up to its end)
   109
-      found objects with malformed metadata (invalid JSON other than truncated, or not a JSON object)
+      found objects or internal entries with malformed metadata (invalid JSON other than truncated, or not a JSON object)
   102
       found objects sharing sproxyd keys with other objects
   104
-      found objects with empty metadata
+      found objects or internal entries with empty metadata
   111
       found objects with metadata holding only an "infinite" version ID and "isNull"
   105
-      found objects with broken metadata (missing or invalid content-length, invalid location, or invalid sproxyd key)
+      found objects or MPU parts with broken metadata (missing or invalid content-length, location or sproxyd key)
   112
       found objects with versioned keys but no master key
   113
@@ -624,13 +649,13 @@ log line gives all the counters.
   107
       found objects with a duplicate "versionId" metadata field
   110
-      found objects with whitespace after the JSON object in their metadata
+      found objects or internal entries with whitespace after the JSON object in their metadata
   117
-      found objects with sproxyd keys not checked, as their location is not in the location configuration
+      found objects or MPU parts with sproxyd keys not checked, as their location is not in the location configuration
   118
-      found objects with a location "dataStoreType" not matching its type in the location configuration
+      found objects or MPU parts with a location "dataStoreType" not matching its type in the location configuration
   103
-      found objects not fully checked because of errors
+      found objects or internal entries not fully checked because of errors
   128 + signal number (e.g. 130 for SIGINT, 143 for SIGTERM)
       scan interrupted, not complete
 
@@ -778,6 +803,29 @@ Logged fields:
   checked because of other errors (other sproxyd HTTP error, sproxyd
   connection error, error fetching the locations from bucketd). They
   may be transient: re-check these objects
+
+* **internalEntriesScanned**: number of entries of internal buckets
+  scanned, including MPU parts (see **Internal buckets**)
+
+* **mpuPartsScanned**: number of MPU parts whose locations were checked
+
+* **mpuPartsWithKeysNotOnSproxyd**: same as **haveKeysNotOnSproxyd**,
+  for MPU parts
+
+* **mpuPartsKeysPerLocation**: same as **keysPerLocation**, for the keys
+  of MPU parts. A part copied from an object can have several keys
+
+* **internalEntriesWithTruncatedMetadata**,
+  **internalEntriesWithMalformedMetadata**,
+  **internalEntriesWithEmptyMetadata**,
+  **internalEntriesWithTrailingWhitespace**, **internalEntriesErrors**:
+  same as the matching fields of objects, for entries of internal
+  buckets. Errors on MPU parts are counted in **internalEntriesErrors**
+
+* **mpuPartsWithMissingKeys**, **mpuPartsWithUnreadableKeys**,
+  **mpuPartsWithBrokenMetadata**, **mpuPartsWithUnresolvedLocations**,
+  **mpuPartsWithLocationTypeMismatch**: same as the matching fields of
+  objects, for MPU parts
 
 * **url**: current URL `s3://bucket[/object]` for the current listing
   iteration, can be used to resume a scan from this point passing

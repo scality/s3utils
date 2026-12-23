@@ -87,7 +87,11 @@ const OPTIONS = {
         default: 1000,
     },
     mpuOnly: {
-        description: 'only scan objects uploaded with multipart upload method',
+        description:
+            'skip the location checks of objects not uploaded with the ' +
+            'multipart upload method: only their metadata is checked. ' +
+            'Internal buckets are still fully scanned, including the ' +
+            'parts of incomplete multipart uploads',
         type: 'boolean',
         default: false,
     },
