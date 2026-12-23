@@ -486,8 +486,9 @@ The scan of raft sessions includes the internal buckets
 and `users..bucket`, holding the buckets of each account. With
 `--buckets`, they are only scanned if explicitly listed.
 
-Their entries are not finished objects, so they are counted apart, in
-the fields starting with **internalEntries** and **mpuParts**:
+Their entries are not finished objects, so they are counted apart in
+the log fields: MPU parts in the **mpuParts** group, all other entries
+in the **internalEntries** group:
 
 - all entries must be valid, non-empty JSON objects, without
   whitespace after them
@@ -508,8 +509,8 @@ Each key of an object belongs to the location named by the
 location for entries stored as a bare key string. Keys of locations
 not stored on sproxyd, e.g. cloud locations, are neither checked on
 the RING nor compared for duplicates, and the
-objects that have such keys are counted in **haveKeysNotOnSproxyd**,
-and MPU parts in **mpuPartsWithKeysNotOnSproxyd**.
+objects and MPU parts that have such keys are counted in
+**withKeysNotOnSproxyd**.
 
 With `--location-config-file` (or `LOCATION_CONFIG_FILE`), the
 locations are taken from the given location configuration file, as
@@ -525,12 +526,12 @@ data path:
 - locations of other types are not stored on sproxyd
 
 - keys of locations not in the location configuration are reported as
-  unresolved, counted in **haveUnresolvedLocations** when checking
+  unresolved, counted in **unresolvedLocations** when checking
   sproxyd keys
 
 - objects with a location entry whose `dataStoreType` differs from the
   type of its location in the location configuration are counted in
-  **haveLocationTypeMismatch**: the location configuration prevails
+  **locationTypeMismatch**: the location configuration prevails
 
 Without a location configuration, keys of location entries with a
 `dataStoreType` other than `scality` belong to external locations, and
@@ -542,7 +543,7 @@ drivers.
 
 Keys stored on sproxyd must be in the sproxyd key format (40
 upper-case hexadecimal digits): objects with other keys are counted in
-**haveBrokenMetadata**, and their other keys are still checked.
+**brokenMetadata**, and their other keys are still checked.
 
 With `--check-missing-sproxyd-keys`, the scan also fails if a location
 of the location configuration stored on sproxyd does not match any ring
@@ -614,7 +615,7 @@ Exit codes:
 
 When the scan completes and finds several kinds of issues, the exit
 code is the first one listed below that applies. The "completed scan"
-log line gives all the counters.
+log line gives the number of each kind of issue found.
 
   0
       scan completed, no issue found
@@ -720,112 +721,126 @@ defined. It shows statistics about the scan in progress.
 
 Logged fields:
 
-* **scanned**: number of objects scanned
+* **scanned**: number of entries scanned, each counted in a single
+  group:
 
-* **skipped**: number of objects skipped (in case MPU_ONLY is set)
+    * **objects**: number of objects scanned
 
-* **haveKeysNotOnSproxyd**: number of object versions found with at
-  least one key of a location not stored on sproxyd, e.g. a cloud
-  location, whose keys are not checked (see **Locations**)
+    * **internalEntries**: number of entries of internal buckets
+      scanned, other than MPU parts (see **Internal buckets**)
 
-* **keysPerLocation**: number of keys of the scanned object versions
-  for each location, by `dataStoreName`, e.g.
-  `{"us-east-1":1200,"dc-2":300}`. It includes keys that are not
-  checked, e.g. of cloud locations. Alias locations are counted under
-  their own name, and entries stored as a bare key string under
-  `sproxyd`, the name of the legacy location. Invalid entries without
-  a `dataStoreName` are not counted
+    * **mpuParts**: number of MPU parts scanned
 
-* **haveMissingKeys**: number of object versions found with at least
-  one missing sproxyd key (only when checking sproxyd keys)
+* **skipped**: number of entries skipped:
 
-* **haveUnreadableKeys**: number of object versions found with at
-  least one sproxyd key that the RING cannot read (HTTP 422, e.g.
-  `SCAL_RING_ECORRUPT`: possible ARC orphan), only when checking
-  sproxyd keys
+    * **objects**: number of objects skipped (in case MPU_ONLY is set)
 
-* **haveTruncatedMetadata**: number of object versions found with a
-  truncated metadata blob, i.e. valid JSON up to its end
+* **withKeysNotOnSproxyd**: number of entries found with at least one
+  key of a location not stored on sproxyd, e.g. a cloud location, whose
+  keys are not checked (see **Locations**):
 
-* **haveMalformedMetadata**: number of object versions found with a
-  metadata blob that is not valid JSON other than truncated, or that
-  is not a JSON object
+    * **objects**: number of such object versions
 
-* **haveDupKeys**: number of object versions found with at least one
-  sproxyd key shared with another object version
+    * **mpuParts**: number of such MPU parts
 
-* **haveEmptyMetadata**: number of objects found with an empty metadata
-    blob i.e. `{}`
+* **keysPerLocation**: number of keys for each location, by
+  `dataStoreName`:
 
-* **haveInfiniteVersionIdStub**: number of object versions found with
-  a metadata blob only holding an "infinite" version ID and
-  `"isNull": true`
+    * **objects**: number of keys of the scanned object versions, e.g.
+      `{"us-east-1":1200,"dc-2":300}`. It includes keys that are not
+      checked, e.g. of cloud locations. Alias locations are counted
+      under their own name, and entries stored as a bare key string
+      under `sproxyd`, the name of the legacy location. Invalid entries
+      without a `dataStoreName` are not counted
 
-* **haveBrokenMetadata**: number of object versions found with a
-  missing or invalid "content-length" (not a non-negative integer),
-  with an invalid location array, with a location entry without a
-  `dataStoreName`, or with a key stored on sproxyd not in the sproxyd
-  key format
+    * **mpuParts**: same for the keys of the scanned MPU parts. A part
+      copied from an object can have several keys
 
-* **haveVersionWithoutMaster**: number of objects found with versioned
-  keys but no master key
+* **checkMissingSproxydKeys**: whether sproxyd keys are checked. If
+  not, the fields that depend on it are never reported in **issues**
 
-* **haveMasterWithoutVersion**: number of objects found with a master
-  key of a version that is not a null version, but no versioned key
-  of its version ID
+* **issues**: number of issues found, `{}` if none. Only non-zero
+  counters are logged, in the group they belong to: **objects**,
+  **internalEntries** or **mpuParts**, e.g.
+  `{"objects":{"missingKeys":2},"mpuParts":{"missingKeys":1}}`.
 
-* **haveMasterNotLatest**: number of objects found with a master key
-  not of their latest version, i.e. whose first versioned key is of a
-  more recent version
+    In **objects**:
 
-* **haveNullMasterAndNullKey**: number of objects found with a master
-  key of a null version and a null key
+    * **missingKeys**: number of object versions found with at least
+      one missing sproxyd key (only when checking sproxyd keys)
 
-* **haveNonVersionedMasterAndVersions**: number of objects found with
-  a non-versioned master key and versioned keys or a null key
+    * **unreadableKeys**: number of object versions found with at
+      least one sproxyd key that the RING cannot read (HTTP 422, e.g.
+      `SCAL_RING_ECORRUPT`: possible ARC orphan), only when checking
+      sproxyd keys
 
-* **haveDupVersionIds**: number of objects found with a duplicate
-  "versionId" field in their master metadata
+    * **truncatedMetadata**: number of object versions found with a
+      truncated metadata blob, i.e. valid JSON up to its end
 
-* **haveTrailingWhitespace**: number of stored metadata entries found
-  with whitespace after the JSON object (e.g. a trailing newline)
+    * **malformedMetadata**: number of object versions found with a
+      metadata blob that is not valid JSON other than truncated, or that
+      is not a JSON object
 
-* **haveUnresolvedLocations**: number of object versions found with at
-  least one sproxyd key not checked, as its location is not in the
-  location configuration (only when checking sproxyd keys)
+    * **dupKeys**: number of object versions found with at least one
+      sproxyd key shared with another object version
 
-* **haveLocationTypeMismatch**: number of object versions found with
-  at least one location entry whose `dataStoreType` differs from the
-  type of its location in the location configuration (only with a
-  location configuration)
+    * **emptyMetadata**: number of objects found with an empty metadata
+      blob i.e. `{}`
 
-* **errors**: number of object versions that could not be fully
-  checked because of other errors (other sproxyd HTTP error, sproxyd
-  connection error, error fetching the locations from bucketd). They
-  may be transient: re-check these objects
+    * **infiniteVersionIdStub**: number of object versions found with
+      a metadata blob only holding an "infinite" version ID and
+      `"isNull": true`
 
-* **internalEntriesScanned**: number of entries of internal buckets
-  scanned, including MPU parts (see **Internal buckets**)
+    * **brokenMetadata**: number of object versions found with a
+      missing or invalid "content-length" (not a non-negative integer),
+      with an invalid location array, with a location entry without a
+      `dataStoreName`, or with a key stored on sproxyd not in the sproxyd
+      key format
 
-* **mpuPartsScanned**: number of MPU parts whose locations were checked
+    * **versionWithoutMaster**: number of objects found with versioned
+      keys but no master key
 
-* **mpuPartsWithKeysNotOnSproxyd**: same as **haveKeysNotOnSproxyd**,
-  for MPU parts
+    * **masterWithoutVersion**: number of objects found with a master
+      key of a version that is not a null version, but no versioned key
+      of its version ID
 
-* **mpuPartsKeysPerLocation**: same as **keysPerLocation**, for the keys
-  of MPU parts. A part copied from an object can have several keys
+    * **masterNotLatest**: number of objects found with a master key
+      not of their latest version, i.e. whose first versioned key is of a
+      more recent version
 
-* **internalEntriesWithTruncatedMetadata**,
-  **internalEntriesWithMalformedMetadata**,
-  **internalEntriesWithEmptyMetadata**,
-  **internalEntriesWithTrailingWhitespace**, **internalEntriesErrors**:
-  same as the matching fields of objects, for entries of internal
-  buckets. Errors on MPU parts are counted in **internalEntriesErrors**
+    * **nullMasterAndNullKey**: number of objects found with a master
+      key of a null version and a null key
 
-* **mpuPartsWithMissingKeys**, **mpuPartsWithUnreadableKeys**,
-  **mpuPartsWithBrokenMetadata**, **mpuPartsWithUnresolvedLocations**,
-  **mpuPartsWithLocationTypeMismatch**: same as the matching fields of
-  objects, for MPU parts
+    * **nonVersionedMasterAndVersions**: number of objects found with
+      a non-versioned master key and versioned keys or a null key
+
+    * **dupVersionIds**: number of objects found with a duplicate
+      "versionId" field in their master metadata
+
+    * **trailingWhitespace**: number of stored metadata entries found
+      with whitespace after the JSON object (e.g. a trailing newline)
+
+    * **unresolvedLocations**: number of object versions found with at
+      least one sproxyd key not checked, as its location is not in the
+      location configuration (only when checking sproxyd keys)
+
+    * **locationTypeMismatch**: number of object versions found with
+      at least one location entry whose `dataStoreType` differs from the
+      type of its location in the location configuration (only with a
+      location configuration)
+
+    * **errors**: number of object versions that could not be fully
+      checked because of other errors (other sproxyd HTTP error, sproxyd
+      connection error, error fetching the locations from bucketd). They
+      may be transient: re-check these objects
+
+    In **internalEntries**: **truncatedMetadata**,
+    **malformedMetadata**, **emptyMetadata**, **trailingWhitespace** and
+    **errors**.
+
+    In **mpuParts**: the same as **internalEntries**, and
+    **missingKeys**, **unreadableKeys**, **brokenMetadata**,
+    **unresolvedLocations** and **locationTypeMismatch**.
 
 * **url**: current URL `s3://bucket[/object]` for the current listing
   iteration, can be used to resume a scan from this point passing
@@ -834,9 +849,14 @@ Logged fields:
 Example:
 
 ```
-{"name":"s3utils:metadataScan","time":1585700528238,"skipped":0,"scanned":115833,
-"haveMissingKeys":2,"haveDupKeys":0,"url":"s3://some-bucket/object1234","level":"info",
-"message":"progress update","hostname":"e923ec732b42","pid":67}
+{"name":"s3utils:metadataScan","time":1585700528238,
+"scanned":{"objects":115833,"internalEntries":2,"mpuParts":40},"skipped":{"objects":0},
+"withKeysNotOnSproxyd":{"objects":0,"mpuParts":0},
+"keysPerLocation":{"objects":{"us-east-1":120412},"mpuParts":{"us-east-1":40}},
+"checkMissingSproxydKeys":true,
+"issues":{"objects":{"missingKeys":2},"mpuParts":{"missingKeys":1}},
+"url":"s3://some-bucket/object1234","level":"info","message":"progress update",
+"hostname":"e923ec732b42","pid":67}
 ```
 
 ### Warnings
@@ -972,7 +992,7 @@ location of sproxyd key not in the location configuration
 This message is reported when checking sproxyd keys with a location
 configuration, for a key whose location is not in the location
 configuration: the key is not checked, and the object is counted in
-**haveUnresolvedLocations**. The location configuration may not be the
+**unresolvedLocations**. The location configuration may not be the
 one of the S3 container, or the location entry of the object may be
 invalid.
 
@@ -993,7 +1013,7 @@ This message is reported with a location configuration, for a
 location entry whose `dataStoreType` differs from the type of its
 location in the location configuration. The key is handled according
 to the location configuration, and the object is counted in
-**haveLocationTypeMismatch**. The location configuration may not be
+**locationTypeMismatch**. The location configuration may not be
 the one of the S3 container.
 
 Logged fields:
@@ -1017,7 +1037,7 @@ location without "dataStoreName"
 This message is reported for a location entry that is an object
 without a `dataStoreName`, so its location is not known. The key is
 neither checked nor compared for duplicates, and the object is counted
-in **haveBrokenMetadata**.
+in **brokenMetadata**.
 
 Logged fields:
 
@@ -1035,7 +1055,7 @@ invalid sproxyd key
 This message is reported for a key stored on sproxyd that is not in
 the sproxyd key format (40 upper-case hexadecimal digits). The key is
 neither checked nor compared for duplicates, and the object is counted
-in **haveBrokenMetadata**. Without a location configuration, it may
+in **brokenMetadata**. Without a location configuration, it may
 also be the key of an external location whose entry has no
 `dataStoreType`: a location configuration then tells it apart.
 
@@ -1217,7 +1237,7 @@ object with missing content-length found
 
 This message is reported when the metadata of an object version has
 no "content-length" attribute, Place Holder Deletes (PHDs) excepted.
-It is counted in **haveBrokenMetadata**, and its locations are not
+It is counted in **brokenMetadata**, and its locations are not
 checked.
 
 Logged fields:
@@ -1246,7 +1266,7 @@ object with non-zero content-length has invalid or empty location data
 
 This message is reported when an object version with a non-zero
 "content-length" has a location attribute that is not an array, or an
-empty array. It is counted in **haveBrokenMetadata**.
+empty array. It is counted in **brokenMetadata**.
 
 Logged fields:
 
