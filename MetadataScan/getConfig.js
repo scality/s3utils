@@ -100,6 +100,14 @@ const OPTIONS = {
         type: 'boolean',
         default: getCheckMissingSproxydKeysDefault,
     },
+    locationConfigFile: {
+        description:
+            'path of the location configuration file (locationConfig.json), to check ' +
+            'each sproxyd key on the ring driver of its location: needed with ' +
+            '--check-missing-sproxyd-keys when sproxyd declares several ring drivers',
+        type: 'string',
+        default: undefined,
+    },
     listingDigestsOutputDir: {
         description: 'output listing digests into the specified directory (in the LevelDB format)',
         type: 'string',

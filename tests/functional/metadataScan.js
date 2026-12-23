@@ -472,11 +472,14 @@ describe('metadataScan', () => {
             expect(logs.filter(entry => entry.level === 'error')).toEqual([]);
             const summary = findLogs(logs, 'completed scan');
             expect(summary).toHaveLength(1);
-            // sproxyd keys were not checked: no "haveMissingKeys" nor
-            // "haveUnreadableKeys" field
+            // sproxyd keys were not checked: no "haveMissingKeys",
+            // "haveUnreadableKeys" nor "haveUnresolvedLocations" field
             expect(summary[0].data).toEqual({
                 skipped: 0,
                 scanned: 4,
+                haveKeysNotOnSproxyd: 0,
+                // key3 is counted once, and key2 of the PHD is not
+                keysPerLocation: { 'us-east-1': 3 },
                 haveTruncatedMetadata: 0,
                 haveMalformedMetadata: 0,
                 haveDupKeys: 0,
@@ -1252,6 +1255,135 @@ describe('metadataScan', () => {
             });
         });
 
+        it('should check sproxyd keys of locations stored as bare strings', async () => {
+            const [key1, missingKey, dupKey] = newSproxydKeys(3);
+            fakeSproxyd.missingKeys.add(missingKey);
+            const bucket = await setupBucket({
+                object1: objectMD([key1, missingKey], { location: [key1, missingKey] }),
+                object2: objectMD([dupKey]),
+                object3: objectMD([dupKey], { location: [dupKey] }),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(101);
+            expect(status).toMatchObject({
+                objectsScanned: 3,
+                objectsWithMissingKeys: 1,
+                objectsWithDupKeys: 1,
+                objectsErrors: 0,
+            });
+            const missingLogs = findLogs(logs, 'sproxyd check reported missing key');
+            expect(missingLogs).toHaveLength(1);
+            expect(missingLogs[0].data).toMatchObject({
+                objectUrl: `s3://${bucket}/object1`,
+                sproxydKey: missingKey,
+            });
+            const dupLogs = findLogs(logs, 'duplicate sproxyd key found');
+            expect(dupLogs).toHaveLength(1);
+            expect(dupLogs[0].data).toMatchObject({ sproxydKey: dupKey });
+        });
+
+        it('should not check keys of locations not of the "scality" type without a location configuration', async () => {
+            const [key1] = newSproxydKeys(1);
+            const cloudLocation = {
+                key: 'cloud-key',
+                size: 1,
+                start: 0,
+                dataStoreName: 'aws-location',
+                dataStoreType: 'aws_s3',
+            };
+            const bucket = await setupBucket({
+                object1: objectMD([key1, 'cloud-key'], { location: [...locations([key1]), cloudLocation] }),
+                // same key, not reported as a duplicate
+                object2: objectMD(['cloud-key'], { location: [cloudLocation] }),
+            });
+
+            const { status, exitCode } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({
+                objectsScanned: 2,
+                objectsWithKeysNotOnSproxyd: 2,
+                objectsWithDupKeys: 0,
+                objectsWithMissingKeys: 0,
+            });
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD '))).toEqual([
+                `HEAD /${fakeSproxyd.alias}/${key1}`,
+            ]);
+        });
+
+        it.each([
+            ['with', ['--check-missing-sproxyd-keys']],
+            ['without', []],
+        ])('should report locations without "dataStoreName" as broken metadata, %s key checks', async (_, options) => {
+            const [key1, key2] = newSproxydKeys(2);
+            const bucket = await setupBucket({
+                object: objectMD([key1, key2], {
+                    location: [...locations([key1]), { key: key2, size: 1, start: 1 }],
+                }),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, ...options]);
+
+            expect(exitCode).toBe(105);
+            expect(status).toMatchObject({ objectsScanned: 1, objectsWithBrokenMetadata: 1 });
+            expect(status.keysPerLocation).toEqual({ 'us-east-1': 1 });
+            expect(findLogs(logs, 'location without "dataStoreName"').map(entry => entry.data)).toEqual([
+                { objectUrl: `s3://${bucket}/object`, key: key2 },
+            ]);
+            // valid keys of the object are still checked
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD '))).toEqual(
+                options.length > 0 ? [`HEAD /${fakeSproxyd.alias}/${key1}`] : [],
+            );
+        });
+
+        it('should report keys of sproxyd locations not in the sproxyd key format as broken metadata', async () => {
+            const [key1, key2, key3] = newSproxydKeys(3);
+            const lowerCaseKey = key3.toLowerCase();
+            const bucket = await setupBucket({
+                object1: objectMD([key1, 'invalid-key'], {
+                    location: [
+                        { ...locations([key1])[0], dataStoreType: 'scality' },
+                        // without "dataStoreType", stored on sproxyd
+                        { key: 'invalid-key', size: 1, start: 1, dataStoreName: 'us-east-1' },
+                    ],
+                }),
+                object2: objectMD([key2]),
+                object3: objectMD([lowerCaseKey], {
+                    location: [{ ...locations([lowerCaseKey])[0], dataStoreType: 'scality' }],
+                }),
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(105);
+            expect(status).toMatchObject({
+                objectsScanned: 3,
+                objectsWithBrokenMetadata: 2,
+                objectsWithKeysNotOnSproxyd: 0,
+                objectsWithMissingKeys: 0,
+            });
+            // valid keys of the object are still checked
+            expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD ')).sort()).toEqual(
+                [key1, key2].map(key => `HEAD /${fakeSproxyd.alias}/${key}`).sort(),
+            );
+            expect(findLogs(logs, 'invalid sproxyd key').map(entry => entry.data)).toEqual([
+                {
+                    objectUrl: `s3://${bucket}/object1`,
+                    key: 'invalid-key',
+                    dataStoreName: 'us-east-1',
+                    dataStoreType: undefined,
+                },
+                {
+                    objectUrl: `s3://${bucket}/object3`,
+                    key: lowerCaseKey,
+                    dataStoreName: 'us-east-1',
+                    dataStoreType: 'scality',
+                },
+            ]);
+        });
+
         it('should count sproxyd errors', async () => {
             const [key1, failingKey] = newSproxydKeys(2);
             fakeSproxyd.failingKeys.add(failingKey);
@@ -1389,6 +1521,264 @@ describe('metadataScan', () => {
             await expect(runScan(['--buckets', bucket, '--check-missing-sproxyd-keys'])).rejects.toThrow(
                 /\/\.conf returned status 500/,
             );
+        });
+
+        describe('with several locations', () => {
+            let configDir;
+
+            function scalityLocation(alias) {
+                return {
+                    type: 'scality',
+                    details: {
+                        connector: { sproxyd: { bootstrapList: ['127.0.0.1:8181'], path: `/proxy/${alias}/` } },
+                    },
+                };
+            }
+
+            /**
+             * Write a location configuration as generated by Federation,
+             * with the "legacy" location under the "sproxyd" key and an
+             * alias location
+             *
+             * @param {object} [extraLocations] - locations to add
+             * @return {string} - path of the location configuration file
+             */
+            function writeLocationConfig(extraLocations = {}) {
+                const file = path.join(configDir, 'locationConfig.json');
+                fs.writeFileSync(
+                    file,
+                    JSON.stringify({
+                        'sproxyd': scalityLocation('dc-1'),
+                        'dc-1': scalityLocation('dc-1'),
+                        'us-east-1': scalityLocation('dc-1'),
+                        'dc-2': scalityLocation('dc-2'),
+                        'aws-location': { type: 'aws_s3', details: { bucketName: 'target' } },
+                        ...extraLocations,
+                    }),
+                );
+                return file;
+            }
+
+            function locationsOn(dataStoreName, keys) {
+                return keys.map((key, i) => ({ key, size: 1, start: i, dataStoreName }));
+            }
+
+            beforeAll(() => {
+                configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'metadatascan-'));
+            });
+
+            afterAll(() => {
+                fs.rmSync(configDir, { recursive: true, force: true });
+            });
+
+            beforeEach(() => {
+                fakeSproxyd.aliases = ['dc-1', 'dc-2'];
+            });
+
+            it('should check each sproxyd key on the ring driver of its location', async () => {
+                const [key1, missingKey, key3, key4] = newSproxydKeys(4);
+                fakeSproxyd.missingKeys.add(missingKey);
+                const bucket = await setupBucket({
+                    'object1': objectMD([key1, missingKey], {
+                        location: [...locationsOn('us-east-1', [key1]), ...locationsOn('dc-2', [missingKey])],
+                    }),
+                    // legacy location, stored as a bare key string
+                    'object2': objectMD([key3], { location: [key3] }),
+                    // without "dataStoreName", so broken metadata
+                    'object3': objectMD([key4], { location: [{ key: key4, size: 1, start: 0 }] }),
+                    'cloud-object': objectMD(['cloud-object'], {
+                        location: locationsOn('aws-location', ['cloud-object']),
+                    }),
+                });
+
+                const { status, exitCode, logs } = await runScan([
+                    '--buckets',
+                    bucket,
+                    '--check-missing-sproxyd-keys',
+                    '--location-config-file',
+                    writeLocationConfig(),
+                ]);
+
+                expect(exitCode).toBe(101);
+                expect(status).toMatchObject({
+                    objectsScanned: 4,
+                    objectsWithKeysNotOnSproxyd: 1,
+                    objectsWithMissingKeys: 1,
+                    objectsWithBrokenMetadata: 1,
+                    objectsWithUnresolvedLocations: 0,
+                    objectsErrors: 0,
+                });
+                // the key of object3 is not counted
+                expect(status.keysPerLocation).toEqual({
+                    'us-east-1': 1,
+                    'dc-2': 1,
+                    'sproxyd': 1,
+                    'aws-location': 1,
+                });
+                expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD ')).sort()).toEqual(
+                    [`/dc-1/${key1}`, `/dc-2/${missingKey}`, `/dc-1/${key3}`].map(url => `HEAD ${url}`).sort(),
+                );
+                const missingLogs = findLogs(logs, 'sproxyd check reported missing key');
+                expect(missingLogs).toHaveLength(1);
+                expect(missingLogs[0].data).toEqual({
+                    objectUrl: `s3://${bucket}/object1`,
+                    sproxydKey: missingKey,
+                    dataStoreName: 'dc-2',
+                    sproxydAlias: 'dc-2',
+                });
+            });
+
+            it('should not report duplicates of keys not stored on sproxyd, without checking keys', async () => {
+                const [key1] = newSproxydKeys(1);
+                // cloud locations may have the same key for several
+                // objects, e.g. the object key for all its versions
+                const bucket = await setupBucket({
+                    object1: objectMD([key1, 'cloud-key'], {
+                        location: [...locationsOn('dc-1', [key1]), ...locationsOn('aws-location', ['cloud-key'])],
+                    }),
+                    object2: objectMD(['cloud-key'], { location: locationsOn('aws-location', ['cloud-key']) }),
+                });
+
+                const { status, exitCode } = await runScan([
+                    '--buckets',
+                    bucket,
+                    '--location-config-file',
+                    writeLocationConfig(),
+                ]);
+
+                expect(exitCode).toBe(0);
+                expect(status).toMatchObject({
+                    objectsScanned: 2,
+                    objectsWithKeysNotOnSproxyd: 2,
+                    objectsWithDupKeys: 0,
+                });
+                // sproxyd is not queried without checking keys
+                expect(fakeSproxyd.requests).toEqual([]);
+            });
+
+            it('should count objects with locations not in the location configuration', async () => {
+                const [key1, key2] = newSproxydKeys(2);
+                const bucket = await setupBucket({
+                    object: objectMD([key1, key2], {
+                        location: [...locationsOn('dc-1', [key1]), ...locationsOn('unknown', [key2])],
+                    }),
+                });
+
+                const { status, exitCode, logs } = await runScan([
+                    '--buckets',
+                    bucket,
+                    '--check-missing-sproxyd-keys',
+                    '--location-config-file',
+                    writeLocationConfig(),
+                ]);
+
+                expect(exitCode).toBe(117);
+                expect(status).toMatchObject({
+                    objectsScanned: 1,
+                    objectsWithMissingKeys: 0,
+                    objectsWithUnresolvedLocations: 1,
+                });
+                expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD '))).toEqual([`HEAD /dc-1/${key1}`]);
+                expect(findLogs(logs, 'location of sproxyd key not in the location configuration')).toEqual([
+                    {
+                        level: 'error',
+                        message: 'location of sproxyd key not in the location configuration',
+                        data: { objectUrl: `s3://${bucket}/object`, sproxydKey: key2, dataStoreName: 'unknown' },
+                    },
+                ]);
+            });
+
+            it('should count objects with a location type not matching the location configuration', async () => {
+                const [key1, key2] = newSproxydKeys(2);
+                const bucket = await setupBucket({
+                    // checked as stored on sproxyd, as configured
+                    object1: objectMD([key1], {
+                        location: [{ ...locationsOn('dc-1', [key1])[0], dataStoreType: 'aws_s3' }],
+                    }),
+                    // not checked as not stored on sproxyd, as configured
+                    object2: objectMD(['cloud-key'], {
+                        location: [{ ...locationsOn('aws-location', ['cloud-key'])[0], dataStoreType: 'scality' }],
+                    }),
+                    object3: objectMD([key2], {
+                        location: [{ ...locationsOn('dc-2', [key2])[0], dataStoreType: 'scality' }],
+                    }),
+                });
+
+                const { status, exitCode, logs } = await runScan([
+                    '--buckets',
+                    bucket,
+                    '--check-missing-sproxyd-keys',
+                    '--location-config-file',
+                    writeLocationConfig(),
+                ]);
+
+                expect(exitCode).toBe(118);
+                expect(status).toMatchObject({
+                    objectsScanned: 3,
+                    objectsWithKeysNotOnSproxyd: 1,
+                    objectsWithLocationTypeMismatch: 2,
+                    objectsWithBrokenMetadata: 0,
+                });
+                expect(fakeSproxyd.requests.filter(req => req.startsWith('HEAD ')).sort()).toEqual(
+                    [`/dc-1/${key1}`, `/dc-2/${key2}`].map(url => `HEAD ${url}`).sort(),
+                );
+                expect(
+                    findLogs(logs, 'location type not matching the location configuration').map(entry => entry.data),
+                ).toEqual([
+                    {
+                        objectUrl: `s3://${bucket}/object1`,
+                        key: key1,
+                        dataStoreName: 'dc-1',
+                        dataStoreType: 'aws_s3',
+                        configuredDataStoreType: 'scality',
+                    },
+                    {
+                        objectUrl: `s3://${bucket}/object2`,
+                        key: 'cloud-key',
+                        dataStoreName: 'aws-location',
+                        dataStoreType: 'scality',
+                        configuredDataStoreType: 'aws_s3',
+                    },
+                ]);
+            });
+
+            it('should fail without a location configuration', async () => {
+                const bucket = await setupBucket({ object: objectMD(newSproxydKeys(1)) });
+
+                await expect(runScan(['--buckets', bucket, '--check-missing-sproxyd-keys'])).rejects.toThrow(
+                    'sproxyd declares several ring drivers (dc-1, dc-2)',
+                );
+            });
+
+            it('should fail when a location does not match any ring driver', async () => {
+                const bucket = await setupBucket({ object: objectMD(newSproxydKeys(1)) });
+                const locationConfigFile = writeLocationConfig({ 'dc-3': scalityLocation('dc-3') });
+
+                await expect(
+                    runScan([
+                        '--buckets',
+                        bucket,
+                        '--check-missing-sproxyd-keys',
+                        '--location-config-file',
+                        locationConfigFile,
+                    ]),
+                ).rejects.toThrow('location "dc-3" has the sproxyd path "/proxy/dc-3/"');
+            });
+
+            it('should fail when the location configuration file cannot be read', async () => {
+                const bucket = await setupBucket({ object: objectMD(newSproxydKeys(1)) });
+                const locationConfigFile = path.join(configDir, 'nonexistent.json');
+
+                await expect(
+                    runScan([
+                        '--buckets',
+                        bucket,
+                        '--check-missing-sproxyd-keys',
+                        '--location-config-file',
+                        locationConfigFile,
+                    ]),
+                ).rejects.toThrow(`location configuration file ${locationConfigFile} is missing or is not valid JSON`);
+            });
         });
     });
 
