@@ -7,8 +7,10 @@ const http = require('http');
  * - GET /.conf returns the ring driver alias
  *
  * - HEAD /<alias>/<key> returns 200, unless the key is registered as
- *   missing (404) or as failing (500), or requests are held (see
- *   holdRequests())
+ *   missing (404), as unreadable (422, with a SCAL_RING_ECORRUPT ring
+ *   status as the RING returns for a corrupted ARC key) or as failing
+ *   (500, with a SCAL_RING_ERROR ring status), or requests are held
+ *   (see holdRequests())
  *
  * All received requests are recorded in "requests", as
  * "<method> <url>" strings.
@@ -17,6 +19,7 @@ class FakeSproxyd {
     constructor() {
         this.alias = 'arc';
         this.missingKeys = new Set();
+        this.unreadableKeys = new Set();
         this.failingKeys = new Set();
         this.confStatus = 200;
         this.requests = [];
@@ -40,8 +43,10 @@ class FakeSproxyd {
             const key = req.url.slice(prefix.length);
             if (this.missingKeys.has(key)) {
                 res.writeHead(404);
+            } else if (this.unreadableKeys.has(key)) {
+                res.writeHead(422, { 'X-Scal-Ring-Status': 'SCAL_RING_ECORRUPT' });
             } else if (this.failingKeys.has(key)) {
-                res.writeHead(500);
+                res.writeHead(500, { 'X-Scal-Ring-Status': 'SCAL_RING_ERROR' });
             } else {
                 res.writeHead(200);
             }
@@ -72,6 +77,7 @@ class FakeSproxyd {
      */
     reset() {
         this.missingKeys.clear();
+        this.unreadableKeys.clear();
         this.failingKeys.clear();
         this.confStatus = 200;
         this.requests = [];
