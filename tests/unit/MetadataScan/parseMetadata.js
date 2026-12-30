@@ -1,4 +1,4 @@
-const { getInfVid } = require('arsenal').versioning.VersionID;
+const { getInfVid } = require('@scality/arsenal').versioning.VersionID;
 const {
     isTruncatedJSONError,
     parseMetadata,
