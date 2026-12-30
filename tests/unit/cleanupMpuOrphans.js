@@ -66,10 +66,9 @@ describe('getUploadIdsWithOverview', () => {
     });
 
     test('populates uploadIds from a single page of overview keys', async () => {
-        httpRequest.mockResolvedValueOnce(fakeResponse(200, listingPage([
-            overviewKey('object1', 'uploadId1'),
-            overviewKey('object2', 'uploadId2'),
-        ])));
+        httpRequest.mockResolvedValueOnce(
+            fakeResponse(200, listingPage([overviewKey('object1', 'uploadId1'), overviewKey('object2', 'uploadId2')])),
+        );
 
         const uploadIds = new Set();
         await getUploadIdsWithOverview(BUCKETD_HOSTPORT, SHADOW_BUCKET, uploadIds);
@@ -82,13 +81,13 @@ describe('getUploadIdsWithOverview', () => {
     test('follows pagination and uses last key of each page as the next marker', async () => {
         const lastKeyPage1 = overviewKey('object1', 'uploadId1');
         httpRequest
-            .mockResolvedValueOnce(fakeResponse(200, {
-                Contents: [{ key: lastKeyPage1 }],
-                IsTruncated: true,
-            }))
-            .mockResolvedValueOnce(fakeResponse(200, listingPage([
-                overviewKey('object2', 'uploadId2'),
-            ])));
+            .mockResolvedValueOnce(
+                fakeResponse(200, {
+                    Contents: [{ key: lastKeyPage1 }],
+                    IsTruncated: true,
+                }),
+            )
+            .mockResolvedValueOnce(fakeResponse(200, listingPage([overviewKey('object2', 'uploadId2')])));
 
         const uploadIds = new Set();
         await getUploadIdsWithOverview(BUCKETD_HOSTPORT, SHADOW_BUCKET, uploadIds);
@@ -121,9 +120,9 @@ describe('getUploadIdsWithOverview', () => {
         // overview key format: overview..|..<objectKey>..|..<uploadId>
         // split('..|..') takes the LAST part as uploadId, so embedded
         // separators in the object key are handled correctly
-        httpRequest.mockResolvedValueOnce(fakeResponse(200, listingPage([
-            overviewKey('dir..|..subdir/object', 'uploadId1'),
-        ])));
+        httpRequest.mockResolvedValueOnce(
+            fakeResponse(200, listingPage([overviewKey('dir..|..subdir/object', 'uploadId1')])),
+        );
 
         const uploadIds = new Set();
         await getUploadIdsWithOverview(BUCKETD_HOSTPORT, SHADOW_BUCKET, uploadIds);

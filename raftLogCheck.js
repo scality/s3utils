@@ -3,8 +3,7 @@ const https = require('https');
 const async = require('async');
 const werelogs = require('werelogs');
 
-const logLevel = Number.parseInt(process.env.DEBUG, 10) === 1
-    ? 'debug' : 'info';
+const logLevel = Number.parseInt(process.env.DEBUG, 10) === 1 ? 'debug' : 'info';
 const loggerConfig = {
     level: logLevel,
     dump: 'error',

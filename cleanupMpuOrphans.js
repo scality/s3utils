@@ -161,18 +161,19 @@ async function raftSessionsToBuckets() {
         return;
     }
     const rsList = RAFT_SESSIONS.split(',');
-    await Promise.all(rsList.map(async rs => {
-        const url = `http://${BUCKETD_HOSTPORT}/_/raft_sessions/${rs}/bucket`;
-        const res = await httpRequest('GET', url, RETRY_PARAMS);
-        if (res.statusCode !== 200) {
-            throw new Error(`GET ${url} returned status ${res.statusCode}`);
-        }
-        const resp = JSON.parse(res.body);
-        remainingBuckets = remainingBuckets.concat(resp.filter(
-            bucket => !bucket.startsWith('mpuShadowBucket')
-                && bucket !== 'users..bucket',
-        ));
-    }));
+    await Promise.all(
+        rsList.map(async rs => {
+            const url = `http://${BUCKETD_HOSTPORT}/_/raft_sessions/${rs}/bucket`;
+            const res = await httpRequest('GET', url, RETRY_PARAMS);
+            if (res.statusCode !== 200) {
+                throw new Error(`GET ${url} returned status ${res.statusCode}`);
+            }
+            const resp = JSON.parse(res.body);
+            remainingBuckets = remainingBuckets.concat(
+                resp.filter(bucket => !bucket.startsWith('mpuShadowBucket') && bucket !== 'users..bucket'),
+            );
+        }),
+    );
 }
 
 const OVERVIEW_KEY_PREFIX = 'overview..|..';
@@ -194,10 +195,11 @@ async function getUploadIdsWithOverview(bucketdHostport, shadowBucket, uploadIds
     let marker = '';
     let isTruncated = true;
     while (isTruncated) {
-        const url = `http://${bucketdHostport}/default/bucket/${shadowBucket}`
-            + `?prefix=${encodeURIComponent(OVERVIEW_KEY_PREFIX)}&maxKeys=${pageSize}`
-            + `&marker=${encodeURIComponent(marker)}`;
-         
+        const url =
+            `http://${bucketdHostport}/default/bucket/${shadowBucket}` +
+            `?prefix=${encodeURIComponent(OVERVIEW_KEY_PREFIX)}&maxKeys=${pageSize}` +
+            `&marker=${encodeURIComponent(marker)}`;
+
         const res = await httpRequest('GET', url, retry);
         if (res.statusCode === 404) {
             break;
@@ -238,10 +240,11 @@ async function collectOrphanParts(bucketdHostport, shadowBucket, uploadIdsWithOv
     let partsMarker = '';
     let isTruncated = true;
     while (isTruncated) {
-        const url = `http://${bucketdHostport}/default/bucket/${shadowBucket}`
-            + `?maxKeys=${pageSize}`
-            + `&marker=${encodeURIComponent(partsMarker)}`;
-         
+        const url =
+            `http://${bucketdHostport}/default/bucket/${shadowBucket}` +
+            `?maxKeys=${pageSize}` +
+            `&marker=${encodeURIComponent(partsMarker)}`;
+
         const res = await httpRequest('GET', url, retry);
         if (res.statusCode === 404) {
             break;

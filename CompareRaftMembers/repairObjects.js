@@ -132,51 +132,60 @@ function checkSproxydKeys(bucketdUrl, locations, cb) {
     if (!locations) {
         return process.nextTick(cb);
     }
-    return async.eachSeries(locations, (loc, locDone) => {
-        // existence check
-        const sproxydUrl = `http://${SPROXYD_HOSTPORT}/${sproxydAlias}/${loc.key}`;
-        let locationNotFound = false;
-        async.retry(retryParams, reqDone => httpRequest('HEAD', sproxydUrl, null, (err, res) => {
-            if (err) {
-                log.error('sproxyd check error', {
-                    bucketdUrl,
-                    sproxydKey: loc.key,
-                    error: { message: err.message },
-                });
-                reqDone(err);
-            } else if (res.statusCode === 404) {
-                log.error('sproxyd check reported missing key', {
-                    bucketdUrl,
-                    sproxydKey: loc.key,
-                });
-                locationNotFound = true;
-                reqDone();
-            } else if (res.statusCode !== 200) {
-                log.error('sproxyd check returned HTTP error', {
-                    bucketdUrl,
-                    sproxydKey: loc.key,
-                    httpCode: res.statusCode,
-                });
-                reqDone(err);
-            } else {
-                if (VERBOSE) {
-                    log.info('sproxyd check returned success', {
-                        bucketdUrl,
-                        sproxydKey: loc.key,
-                    });
-                }
-                reqDone();
-            }
-        }), err => {
-            if (err) {
-                return locDone(err);
-            }
-            if (locationNotFound) {
-                return locDone(errors.LocationNotFound);
-            }
-            return locDone();
-        });
-    }, cb);
+    return async.eachSeries(
+        locations,
+        (loc, locDone) => {
+            // existence check
+            const sproxydUrl = `http://${SPROXYD_HOSTPORT}/${sproxydAlias}/${loc.key}`;
+            let locationNotFound = false;
+            async.retry(
+                retryParams,
+                reqDone =>
+                    httpRequest('HEAD', sproxydUrl, null, (err, res) => {
+                        if (err) {
+                            log.error('sproxyd check error', {
+                                bucketdUrl,
+                                sproxydKey: loc.key,
+                                error: { message: err.message },
+                            });
+                            reqDone(err);
+                        } else if (res.statusCode === 404) {
+                            log.error('sproxyd check reported missing key', {
+                                bucketdUrl,
+                                sproxydKey: loc.key,
+                            });
+                            locationNotFound = true;
+                            reqDone();
+                        } else if (res.statusCode !== 200) {
+                            log.error('sproxyd check returned HTTP error', {
+                                bucketdUrl,
+                                sproxydKey: loc.key,
+                                httpCode: res.statusCode,
+                            });
+                            reqDone(err);
+                        } else {
+                            if (VERBOSE) {
+                                log.info('sproxyd check returned success', {
+                                    bucketdUrl,
+                                    sproxydKey: loc.key,
+                                });
+                            }
+                            reqDone();
+                        }
+                    }),
+                err => {
+                    if (err) {
+                        return locDone(err);
+                    }
+                    if (locationNotFound) {
+                        return locDone(errors.LocationNotFound);
+                    }
+                    return locDone();
+                },
+            );
+        },
+        cb,
+    );
 }
 
 function parseDiffKey(diffKey) {
@@ -222,119 +231,85 @@ function repairDiffEntry(diffEntry, cb) {
         Key: key.slice(0, vidSepPos),
     });
 
-    async.waterfall([
-        next => async.map(diffEntry, (diffItem, itemDone) => {
-            if (!diffItem) {
-                return itemDone(null, false);
-            }
-            const parsedMd = JSON.parse(diffItem.value);
-            return checkSproxydKeys(
-                keyBucketdURL,
-                parsedMd.location,
-                err => itemDone(null, !err),
-            );
-        }, next),
-        ([
-            followerIsReadable,
-            leaderIsReadable,
-        ], next) => async.map(
-            [
-                keyBucketdURL,
-                masterKeyBucketdURL,
-            ],
-            (url, urlDone) => {
-                if (!url) {
-                    return urlDone();
-                }
-                return async.retry(
-                    retryParams,
-                    reqDone => httpRequest('GET', url, null, (err, res) => {
-                        if (err || (res.statusCode !== 200 && res.statusCode !== 404)) {
-                            log.error('error during HTTP request to check object metadata prior to repair', {
-                                bucket,
-                                key,
-                                error: err && err.message,
-                                statusCode: res && res.statusCode,
-                            });
-                            return reqDone(err);
+    async.waterfall(
+        [
+            next =>
+                async.map(
+                    diffEntry,
+                    (diffItem, itemDone) => {
+                        if (!diffItem) {
+                            return itemDone(null, false);
                         }
-                        return reqDone(null, res);
-                    }),
-                    urlDone,
-                );
-            },
-            (err, [keyRes, masterKeyRes]) => {
-                if (err) {
-                    return next(err);
+                        const parsedMd = JSON.parse(diffItem.value);
+                        return checkSproxydKeys(keyBucketdURL, parsedMd.location, err => itemDone(null, !err));
+                    },
+                    next,
+                ),
+            ([followerIsReadable, leaderIsReadable], next) =>
+                async.map(
+                    [keyBucketdURL, masterKeyBucketdURL],
+                    (url, urlDone) => {
+                        if (!url) {
+                            return urlDone();
+                        }
+                        return async.retry(
+                            retryParams,
+                            reqDone =>
+                                httpRequest('GET', url, null, (err, res) => {
+                                    if (err || (res.statusCode !== 200 && res.statusCode !== 404)) {
+                                        log.error(
+                                            'error during HTTP request to check object metadata prior to repair',
+                                            {
+                                                bucket,
+                                                key,
+                                                error: err && err.message,
+                                                statusCode: res && res.statusCode,
+                                            },
+                                        );
+                                        return reqDone(err);
+                                    }
+                                    return reqDone(null, res);
+                                }),
+                            urlDone,
+                        );
+                    },
+                    (err, [keyRes, masterKeyRes]) => {
+                        if (err) {
+                            return next(err);
+                        }
+                        const refreshedMd = keyRes.statusCode === 200 ? keyRes.body : null;
+                        const refreshedMasterMd =
+                            masterKeyRes && masterKeyRes.statusCode === 200 ? masterKeyRes.body : null;
+                        const followerState = {
+                            diffMd: diffEntry[0] && diffEntry[0].value,
+                            isReadable: followerIsReadable,
+                        };
+                        const leaderState = {
+                            diffMd: diffEntry[1] && diffEntry[1].value,
+                            isReadable: leaderIsReadable,
+                            refreshedMd,
+                            refreshedMasterMd,
+                        };
+                        return next(null, followerState, leaderState);
+                    },
+                ),
+            (followerState, leaderState, next) => {
+                const repairStrategy = getRepairStrategy(followerState, leaderState);
+                if (repairStrategy.message) {
+                    const logFunc = repairStrategy.status === 'NotRepairable' ? log.warn : log.info;
+                    logFunc.bind(log)(repairStrategy.message, {
+                        bucket,
+                        key,
+                        repairStatus: repairStrategy.status,
+                    });
                 }
-                const refreshedMd = keyRes.statusCode === 200 ? keyRes.body : null;
-                const refreshedMasterMd = masterKeyRes && masterKeyRes.statusCode === 200
-                    ? masterKeyRes.body : null;
-                const followerState = {
-                    diffMd: diffEntry[0] && diffEntry[0].value,
-                    isReadable: followerIsReadable,
-                };
-                const leaderState = {
-                    diffMd: diffEntry[1] && diffEntry[1].value,
-                    isReadable: leaderIsReadable,
-                    refreshedMd,
-                    refreshedMasterMd,
-                };
-                return next(null, followerState, leaderState);
-            },
-        ),
-        (followerState, leaderState, next) => {
-            const repairStrategy = getRepairStrategy(followerState, leaderState);
-            if (repairStrategy.message) {
-                const logFunc = repairStrategy.status === 'NotRepairable' ? log.warn : log.info;
-                logFunc.bind(log)(repairStrategy.message, {
-                    bucket,
-                    key,
-                    repairStatus: repairStrategy.status,
-                });
-            }
-            countByStatus[repairStrategy.status] += 1;
-            if (repairStrategy.status !== 'AutoRepair') {
-                return next();
-            }
-            const repairMd = repairStrategy.source === 'Follower'
-                ? followerState.diffMd
-                : leaderState.diffMd;
-            if (DRY_RUN) {
-                log.info('dry run: did not repair object metadata', {
-                    bucket,
-                    key,
-                    repairStatus: 'AutoRepair',
-                    repairSource: repairStrategy.source,
-                    repairMaster: repairStrategy.repairMaster,
-                });
-                return next();
-            }
-            return async.each(
-                [
-                    keyBucketdURL,
-                    repairStrategy.repairMaster ? masterKeyBucketdURL : null,
-                ],
-                (url, urlDone) => {
-                    if (!url) {
-                        return urlDone();
-                    }
-                    return repairObjectMD(url, repairMd, urlDone);
-                },
-                err => {
-                    if (err) {
-                        log.error('error during repair of object metadata', {
-                            bucket,
-                            key,
-                            repairStatus: 'AutoRepair',
-                            repairSource: repairStrategy.source,
-                            repairMaster: repairStrategy.repairMaster,
-                            error: err.message,
-                        });
-                        countByStatus.AutoRepairError += 1;
-                        return next(err);
-                    }
-                    log.info('repaired object metadata successfully', {
+                countByStatus[repairStrategy.status] += 1;
+                if (repairStrategy.status !== 'AutoRepair') {
+                    return next();
+                }
+                const repairMd = repairStrategy.source === 'Follower' ? followerState.diffMd : leaderState.diffMd;
+                if (DRY_RUN) {
+                    log.info('dry run: did not repair object metadata', {
                         bucket,
                         key,
                         repairStatus: 'AutoRepair',
@@ -342,10 +317,42 @@ function repairDiffEntry(diffEntry, cb) {
                         repairMaster: repairStrategy.repairMaster,
                     });
                     return next();
-                },
-            );
-        },
-    ], () => cb());
+                }
+                return async.each(
+                    [keyBucketdURL, repairStrategy.repairMaster ? masterKeyBucketdURL : null],
+                    (url, urlDone) => {
+                        if (!url) {
+                            return urlDone();
+                        }
+                        return repairObjectMD(url, repairMd, urlDone);
+                    },
+                    err => {
+                        if (err) {
+                            log.error('error during repair of object metadata', {
+                                bucket,
+                                key,
+                                repairStatus: 'AutoRepair',
+                                repairSource: repairStrategy.source,
+                                repairMaster: repairStrategy.repairMaster,
+                                error: err.message,
+                            });
+                            countByStatus.AutoRepairError += 1;
+                            return next(err);
+                        }
+                        log.info('repaired object metadata successfully', {
+                            bucket,
+                            key,
+                            repairStatus: 'AutoRepair',
+                            repairSource: repairStrategy.source,
+                            repairMaster: repairStrategy.repairMaster,
+                        });
+                        return next();
+                    },
+                );
+            },
+        ],
+        () => cb(),
+    );
 }
 
 function consumeStdin(cb) {

@@ -657,16 +657,21 @@ describe('listVersions', () => {
         });
 
         test('skips entries with malformed (non-JSON) metadata in listing response', async () => {
-            httpRequest.mockResolvedValueOnce(fakeResponse(200, listingPage({
-                versions: [
-                    versionEntry('key1', 'vid1'),
-                    {
-                        key: 'key2',
-                        versionId: 'vid2',
-                        value: '{NOTJSON}',
-                    },
-                ],
-            })));
+            httpRequest.mockResolvedValueOnce(
+                fakeResponse(
+                    200,
+                    listingPage({
+                        versions: [
+                            versionEntry('key1', 'vid1'),
+                            {
+                                key: 'key2',
+                                versionId: 'vid2',
+                                value: '{NOTJSON}',
+                            },
+                        ],
+                    }),
+                ),
+            );
 
             const items = await collectAll(listVersions(BUCKETD_HOSTPORT, BUCKET));
             expect(items).toHaveLength(1);
