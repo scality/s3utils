@@ -14,12 +14,12 @@ const getBucketdURL = require('./MetadataScan/getBucketdURL');
 const FindDuplicateSproxydKeys = require('./MetadataScan/FindDuplicateSproxydKeys');
 const validateLocations = require('./MetadataScan/validateLocations');
 const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = require('./MetadataScan/parseMetadata');
-const AbortedError = require('./MetadataScan/AbortedError');
-const httpRequest = require('./MetadataScan/httpRequest');
 const getJSON = require('./MetadataScan/getJSON');
+const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
 const BlockDigestsStorage = require('./CompareRaftMembers/BlockDigestsStorage');
-const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
+const AbortedError = require('./utils/AbortedError');
+const httpRequest = require('./utils/httpRequest');
 const { isHelpRequested } = require('./utils/parseOptions');
 
 // To check duplicate sproxyd keys while coping with out-of-order
@@ -413,7 +413,7 @@ function fetchObjectMetadata(ctx, bucket, objectKey, cb) {
         Bucket: bucket,
         Key: objectKey,
     });
-    httpRequest(ctx.requestOptions, 'GET', url, (err, res) => {
+    httpRequest('GET', url, ctx.requestOptions, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -664,7 +664,7 @@ function checkSproxydKeys(ctx, objectUrl, locations, cb) {
         (loc, locDone) => {
             // existence check
             const sproxydUrl = `http://${config.sproxydHostport}/${ctx.sproxydAlias}/${loc.key}`;
-            httpRequest(ctx.requestOptions, 'HEAD', sproxydUrl, (err, res) => {
+            httpRequest('HEAD', sproxydUrl, ctx.requestOptions, (err, res) => {
                 if (err instanceof AbortedError) {
                     return locDone(err);
                 }

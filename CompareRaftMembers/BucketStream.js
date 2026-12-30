@@ -1,9 +1,10 @@
 const async = require('async');
-const http = require('http');
 const { http: httpArsn } = require('httpagent');
 const stream = require('stream');
 
 const { versioning } = require('arsenal');
+
+const httpRequest = require('../utils/httpRequest');
 
 const httpAgent = new httpArsn.Agent({
     keepAlive: true,
@@ -48,29 +49,21 @@ class BucketStream extends stream.Readable {
     }
 
     _requestWrapper(reqParams, cb) {
-        const req = http.request({
-            hostname: this.bucketdHost,
-            port: this.bucketdPort,
-            agent: httpAgent,
-            ...reqParams,
-        }, res => {
-            const chunks = [];
-            res.on('data', chunk => chunks.push(chunk));
-            res.once('end', () => {
-                if (res.statusCode === 404) {
-                    // bucket/object does not exist: return no contents
-                    return cb();
-                }
-                if (res.statusCode !== 200) {
-                    return cb(new Error(`GET ${reqParams.path} returned status ${res.statusCode}`));
-                }
-                const body = chunks.join('');
-                return cb(null, { statusCode: res.statusCode, body });
-            });
-            res.once('error', err => cb(err));
+        const { method, path } = reqParams;
+        const url = `http://${this.bucketdHost}:${this.bucketdPort}${path}`;
+        httpRequest(method, url, { agent: httpAgent }, (err, res) => {
+            if (err) {
+                return cb(err);
+            }
+            if (res.statusCode === 404) {
+                // bucket/object does not exist: return no contents
+                return cb();
+            }
+            if (res.statusCode !== 200) {
+                return cb(new Error(`GET ${path} returned status ${res.statusCode}`));
+            }
+            return cb(null, { statusCode: res.statusCode, body: res.body });
         });
-        req.once('error', err => cb(err));
-        req.end();
     }
 
     _preprocessItem(item) {

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const { errors } = require('arsenal');
 const { RaftJournalReader } = require('../../../ObjectRepair/DuplicateKeysIngestion');
+const { bucketdAgent } = require('../../../repairDuplicateVersionsSuite');
 const { subscribers } = require('../../../ObjectRepair/SproxydKeysSubscribers');
 
 function getMockResponse(mockStatusCode) {
@@ -32,7 +33,7 @@ function getEmptyRsMockResponse() {
     return mockResponse;
 }
 
-const mockHttpRequest = (err, res) => jest.fn((method, requestUrl, requestBody, callback) => callback(err, res));
+const mockHttpRequest = (err, res) => jest.fn((method, requestUrl, options, callback) => callback(err, res));
 
 function setupJournalReader() {
     const reader = new RaftJournalReader(1, 10, 1, subscribers);
@@ -41,6 +42,27 @@ function setupJournalReader() {
 }
 
 describe('RaftJournalReader', () => {
+    describe('::constructor', () => {
+        const { env } = process;
+
+        afterEach(() => {
+            process.env = env;
+        });
+
+        test('should use an http URL without TLS configuration', () => {
+            expect(setupJournalReader().url).toMatch(/^http:/);
+        });
+
+        test('should use an https URL with a TLS configuration', () => {
+            process.env = {
+                ...env,
+                OBJECT_REPAIR_TLS_KEY_PATH: '/path/to/key',
+                OBJECT_REPAIR_TLS_CERT_PATH: '/path/to/cert',
+            };
+            expect(setupJournalReader().url).toMatch(/^https:/);
+        });
+    });
+
     describe('::setBegin', () => {
         const reader = setupJournalReader();
 
@@ -140,7 +162,7 @@ describe('RaftJournalReader', () => {
             expect(reader._httpRequest).toHaveBeenCalledWith(
                 'GET',
                 expect.anything(),
-                null,
+                { agent: bucketdAgent },
                 expect.anything(),
             );
             expect(err).not.toBe(null);
@@ -154,7 +176,7 @@ describe('RaftJournalReader', () => {
                 expect(reader._httpRequest).toHaveBeenCalledWith(
                     'GET',
                     expect.anything(),
-                    null,
+                    { agent: bucketdAgent },
                     expect.anything(),
                 );
                 expect(err).toBe(null);

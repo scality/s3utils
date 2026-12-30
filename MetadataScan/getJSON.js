@@ -1,4 +1,4 @@
-const httpRequest = require('./httpRequest');
+const httpRequest = require('../utils/httpRequest');
 
 /**
  * Send a GET request and parse its JSON response body
@@ -11,7 +11,7 @@ const httpRequest = require('./httpRequest');
  * @return {undefined}
  */
 function getJSON(requestOptions, url, cb) {
-    httpRequest(requestOptions, 'GET', url, (err, res) => {
+    httpRequest('GET', url, requestOptions, (err, res) => {
         if (err) {
             return cb(err);
         }

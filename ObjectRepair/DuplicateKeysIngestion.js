@@ -1,7 +1,8 @@
 const { waterfall } = require('async');
 const { Logger } = require('werelogs');
 const { errors } = require('arsenal');
-const { httpRequest } = require('../repairDuplicateVersionsSuite');
+const { bucketdAgent } = require('../repairDuplicateVersionsSuite');
+const httpRequest = require('../utils/httpRequest');
 const { SproxydKeysProcessor } = require('./DuplicateKeysWindow');
 const { ProxyLoggerCreator, AggregateLogger } = require('./Logging');
 const { subscribers } = require('./SproxydKeysSubscribers');
@@ -28,16 +29,17 @@ class RaftJournalReader {
         this.cseq = null;
         this.limit = limit;
         this.sessionId = sessionId;
+        this._useHttps =
+            process.env.OBJECT_REPAIR_TLS_KEY_PATH !== undefined &&
+            process.env.OBJECT_REPAIR_TLS_KEY_PATH !== '' &&
+            process.env.OBJECT_REPAIR_TLS_CERT_PATH !== undefined &&
+            process.env.OBJECT_REPAIR_TLS_CERT_PATH !== '';
         this.url = this._getJournalUrl(sessionId);
         this.processor = new SproxydKeysProcessor(
             env.OBJECT_REPAIR_DUPLICATE_KEYS_WINDOW_SIZE,
             subscribers,
         );
         this._httpRequest = httpRequest;
-        this._useHttps = (process.env.OBJECT_REPAIR_TLS_KEY_PATH !== undefined
-                          && process.env.OBJECT_REPAIR_TLS_KEY_PATH !== ''
-                          && process.env.OBJECT_REPAIR_TLS_CERT_PATH !== undefined
-                          && process.env.OBJECT_REPAIR_TLS_CERT_PATH !== '');
     }
 
     /**
@@ -69,7 +71,7 @@ class RaftJournalReader {
         }
         // fetch one record to get cseq
         const requestUrl = `${this.url}/log?begin=1&limit=1&targetLeader=False`;
-        return this._httpRequest('GET', requestUrl, null, (err, res) => {
+        return this._httpRequest('GET', requestUrl, { agent: bucketdAgent }, (err, res) => {
             if (err) {
                 log.error('unable to fetch cseq', { err, requestUrl });
                 return cb(err);
@@ -130,7 +132,7 @@ class RaftJournalReader {
      */
     getBatch(cb) {
         const requestUrl = `${this.url}/log?begin=${this.begin}&limit=${this.limit}&targetLeader=False`;
-        return this._httpRequest('GET', requestUrl, null, (err, res) => {
+        return this._httpRequest('GET', requestUrl, { agent: bucketdAgent }, (err, res) => {
             if (err) {
                 return cb(err);
             }

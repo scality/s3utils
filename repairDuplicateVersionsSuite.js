@@ -2,7 +2,6 @@ const async = require('async');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
-const https = require('https');
 const { http: httpArsn, https: httpsArsn } = require('httpagent');
 
 const { URL } = require('url');
@@ -10,6 +9,8 @@ const readline = require('readline');
 
 const { jsutil, errors } = require('arsenal');
 const { Logger } = require('werelogs');
+
+const httpRequest = require('./utils/httpRequest');
 
 const {
     OBJECT_REPAIR_BUCKETD_HOSTPORT,
@@ -67,53 +68,9 @@ function checkStatus(property) {
     return status[property] > 0;
 }
 
-function httpRequest(method, url, reqBody, cb) {
-    const cbOnce = jsutil.once(cb);
-    const urlObj = new URL(url);
-    const transport = useHttps ? https : http;
-    const req = transport.request({
-        hostname: urlObj.hostname,
-        port: urlObj.port,
-        path: `${urlObj.pathname}${urlObj.search}`,
-        method,
-        agent: bucketdAgent,
-    }, res => {
-        if (method === 'HEAD') {
-            return cbOnce(null, res);
-        }
-        const chunks = [];
-        res.on('data', chunk => chunks.push(chunk));
-        res.once('end', () => {
-            const body = chunks.join('');
-            // eslint-disable-next-line no-param-reassign
-            res.body = body;
-            return cbOnce(null, res);
-        });
-        return res.once('error', err => cbOnce(new Error(
-            'error reading response from HTTP request '
-                + `to ${url}: ${err.message}`
-        )));
-    });
-    req.once('error', err => cbOnce(new Error(
-        `error sending HTTP request to ${url}: ${err.message}`
-    )));
-    if (reqBody) {
-        let reqBuffer;
-        if (Buffer.isBuffer(reqBody)) {
-            reqBuffer = reqBody;
-        } else {
-            reqBuffer = Buffer.from(reqBody, 'utf8');
-        }
-        req.setHeader('content-type', 'application/json');
-        req.setHeader('content-length', reqBuffer.length);
-        req.write(reqBuffer);
-    }
-    req.end();
-}
-
 function getSproxydAlias(cb) {
     const url = `http://${OBJECT_REPAIR_SPROXYD_HOSTPORT}/.conf`;
-    httpRequest('GET', url, null, (err, res) => {
+    httpRequest('GET', url, { agent: sproxydAgent }, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -165,7 +122,7 @@ function fetchObjectMetadata(objectUrl, cb) {
     }
     const bucketAndObject = objectUrl.slice(5);
     const url = `${useHttps ? 'https' : 'http'}://${OBJECT_REPAIR_BUCKETD_HOSTPORT}/default/bucket/${bucketAndObject}`;
-    return httpRequest('GET', url, null, (err, res) => {
+    return httpRequest('GET', url, { agent: bucketdAgent }, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -183,7 +140,12 @@ function putObjectMetadata(objectUrl, objMD, cb) {
     }
     const bucketAndObject = objectUrl.slice(5);
     const url = `${useHttps ? 'https' : 'http'}://${OBJECT_REPAIR_BUCKETD_HOSTPORT}/default/bucket/${bucketAndObject}`;
-    return httpRequest('POST', url, JSON.stringify(objMD), (err, res) => {
+    const options = {
+        agent: bucketdAgent,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(objMD),
+    };
+    return httpRequest('POST', url, options, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -417,10 +379,10 @@ function repairObjects(cb) {
 }
 
 module.exports = {
+    bucketdAgent,
     fetchObjectMetadata,
     putObjectMetadata,
     copySproxydKey,
-    httpRequest,
     repairObject,
     repairObjects,
     readVerifyLog,

@@ -1,47 +1,11 @@
-const http = require('http');
 const async = require('async');
-const { URL } = require('url');
 const { http: httpArsn } = require('httpagent');
 
-const { jsutil } = require('arsenal');
+const httpRequest = require('../utils/httpRequest');
 
 const httpAgent = new httpArsn.Agent({
     keepAlive: true,
 });
-
-// TODO: remove duplication
-function httpRequest(method, url, cb) {
-    const cbOnce = jsutil.once(cb);
-    const urlObj = new URL(url);
-    const req = http.request({
-        hostname: urlObj.hostname,
-        port: urlObj.port,
-        path: `${urlObj.pathname}${urlObj.search}`,
-        method,
-        agent: httpAgent,
-    }, res => {
-        if (method === 'HEAD') {
-            return cbOnce(null, res);
-        }
-        const chunks = [];
-        res.on('data', chunk => chunks.push(chunk));
-        res.once('end', () => {
-            const body = chunks.join('');
-            // eslint-disable-next-line no-param-reassign
-            res.body = body;
-            return cbOnce(null, res);
-        });
-        res.once('error', err => cbOnce(new Error(
-            'error reading response from HTTP request '
-                + `to ${url}: ${err.message}`,
-        )));
-        return undefined;
-    });
-    req.once('error', err => cbOnce(new Error(
-        `error sending HTTP request to ${url}: ${err.message}`,
-    )));
-    req.end();
-}
 
 function getObjectURL(bucket, objectKey) {
     if (!bucket) {
@@ -78,28 +42,32 @@ function listBucketMasterKeys(params, cb) {
         KeyMarker: marker,
     });
     // TODO: get to a maxKeys number of master keys
-    async.retry({
-        times: 100,
-        interval: 5000,
-    }, done => httpRequest('GET', url, (err, res) => {
-        if (err) {
-            return done(err);
-        }
-        if (res.statusCode !== 200) {
-            return done(new Error(`GET ${url} returned status ${res.statusCode}`));
-        }
-        const resp = JSON.parse(res.body);
-        const { Contents, IsTruncated } = resp;
-        let marker = '';
-        if (IsTruncated) {
-            marker = Contents[Contents.length - 1].key;
-        }
-        return done(null, IsTruncated, marker, Contents);
-    }), cb);
+    async.retry(
+        {
+            times: 100,
+            interval: 5000,
+        },
+        done =>
+            httpRequest('GET', url, { agent: httpAgent }, (err, res) => {
+                if (err) {
+                    return done(err);
+                }
+                if (res.statusCode !== 200) {
+                    return done(new Error(`GET ${url} returned status ${res.statusCode}`));
+                }
+                const resp = JSON.parse(res.body);
+                const { Contents, IsTruncated } = resp;
+                let marker = '';
+                if (IsTruncated) {
+                    marker = Contents[Contents.length - 1].key;
+                }
+                return done(null, IsTruncated, marker, Contents);
+            }),
+        cb,
+    );
 }
 
 module.exports = {
-    httpRequest,
     listBucketMasterKeys,
     getBucketdURL,
     getObjectURL,
