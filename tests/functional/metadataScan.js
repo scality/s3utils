@@ -12,6 +12,7 @@ const {
     bucketdHostport,
     uniqueBucketName,
     createBucketWithObjects,
+    putRawEntries,
     deleteBucket,
     getBucketRaftSession,
 } = require('../utils/BucketdSetup');
@@ -110,11 +111,19 @@ describe('metadataScan', () => {
 
     /**
      * Create a bucket with objects, deleted after the test
+     *
+     * @param {object} objects - see createBucketWithObjects()
+     * @param {object} [options] - see createBucket(): without a
+     * "vFormat" option, the format is the default one of the
+     * environment. Note that in v0 format, getting a PHD master key
+     * returns 404, and makes repd repair it, deleting it if there is
+     * no version left.
+     * @return {Promise<string>} - bucket name
      */
-    async function setupBucket(objects) {
+    async function setupBucket(objects, options) {
         const bucket = uniqueBucketName('metadatascan');
         createdBuckets.push(bucket);
-        await createBucketWithObjects(bucket, objects);
+        await createBucketWithObjects(bucket, objects, options);
         return bucket;
     }
 
@@ -622,19 +631,22 @@ describe('metadataScan', () => {
             const bigObjectKeys = newSproxydKeys(200);
             const bigObjectMD = `${JSON.stringify(mpuObjectMD(bigObjectKeys, { versionId: 'v1' }))}\n`;
             expect(bigObjectMD.length).toBeGreaterThanOrEqual(TRIM_METADATA_MIN_BLOB_SIZE);
-            const bucket = await setupBucket({
-                'trailing-newline': `${JSON.stringify(objectMD([key1]))}\n`,
-                // the versioned key is skipped as already processed
-                // as the master key, but still checked as a stored
-                // entry of its own
-                'versioned': `${JSON.stringify(objectMD([key2], { versionId: 'v1' }))}\r\n`,
-                'versioned\0v1': `${JSON.stringify(objectMD([key2], { versionId: 'v1' }))} `,
-                // reported once, whether from the listing entry or
-                // from the fetched metadata if trimmed from the listing
-                'big-mpu': bigObjectMD,
-                'big-mpu\0v1': bigObjectMD,
-                'regular': objectMD([key3]),
-            });
+            const bucket = await setupBucket(
+                {
+                    'trailing-newline': `${JSON.stringify(objectMD([key1]))}\n`,
+                    // the versioned key is skipped as already processed
+                    // as the master key, but still checked as a stored
+                    // entry of its own
+                    'versioned': `${JSON.stringify(objectMD([key2], { versionId: 'v1' }))}\r\n`,
+                    'versioned\0v1': `${JSON.stringify(objectMD([key2], { versionId: 'v1' }))} `,
+                    // reported once, whether from the listing entry or
+                    // from the fetched metadata if trimmed from the listing
+                    'big-mpu': bigObjectMD,
+                    'big-mpu\0v1': bigObjectMD,
+                    'regular': objectMD([key3]),
+                },
+                { vFormat: 'v0' },
+            );
 
             const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
 
@@ -733,14 +745,17 @@ describe('metadataScan', () => {
         it('should detect a duplicate "versionId" field in fetched master key metadata', async () => {
             const noLocationMD = objectMD(newSproxydKeys(1), { versionId: 'v1' });
             delete noLocationMD.location;
-            const bucket = await setupBucket({
-                // fetched as its location may have been trimmed from
-                // the listing, and reported once
-                'no-location': JSON.stringify(noLocationMD).replace(/}$/, ',"versionId":"v2"}'),
-                // skipped, as the first version ID is kept before
-                // fetching the metadata of the master key
-                'no-location\0v1': noLocationMD,
-            });
+            const bucket = await setupBucket(
+                {
+                    // fetched as its location may have been trimmed from
+                    // the listing, and reported once
+                    'no-location': JSON.stringify(noLocationMD).replace(/}$/, ',"versionId":"v2"}'),
+                    // skipped, as the first version ID is kept before
+                    // fetching the metadata of the master key
+                    'no-location\0v1': noLocationMD,
+                },
+                { vFormat: 'v0' },
+            );
 
             const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
 
@@ -1246,16 +1261,19 @@ describe('metadataScan', () => {
     });
 
     describe('--keys-from-stdin', () => {
-        it('should scan the objects given as input', async () => {
-            const [key1, key2] = newSproxydKeys(2);
-            const bucket = await setupBucket({
-                'object': objectMD([key1]),
-                'versioned\0v1': objectMD([key2], { versionId: 'v1' }),
+        it.each(['v0', 'v1'])('should scan the objects given as input from a %s bucket', async vFormat => {
+            const [key1, key2, key3] = newSproxydKeys(3);
+            const bucket = await setupBucket({ object: objectMD([key1]) }, { vFormat });
+            const versionPrefix = vFormat === 'v1' ? '\x7fV' : '';
+            await putRawEntries(bucket, {
+                [`${versionPrefix}versioned\0v1`]: objectMD([key2], { versionId: 'v1' }),
+                [`${versionPrefix}versioned\0`]: objectMD([key3], { versionId: 'v2', isNull: true, isNull2: true }),
             });
             const stdin = Readable.from(
                 [
                     { bucket, key: 'object' },
                     { bucket, key: 'versioned\0v1' },
+                    { bucket, key: 'versioned\0' },
                     { bucket, key: 'does-not-exist' },
                     { key: 'object' },
                 ].map(item => `${JSON.stringify(item)}\n`),
@@ -1265,8 +1283,8 @@ describe('metadataScan', () => {
 
             expect(exitCode).toBe(103);
             expect(status).toMatchObject({
-                // object, versioned\0v1 and does-not-exist
-                objectsScanned: 3,
+                // object, versioned\0v1, versioned\0 and does-not-exist
+                objectsScanned: 4,
                 objectsErrors: 1,
             });
             const fetchErrorLogs = findLogs(logs, 'error fetching object metadata');

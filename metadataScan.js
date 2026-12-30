@@ -10,6 +10,8 @@ const { jsutil, versioning } = require('arsenal');
 const { Logger } = require('werelogs');
 
 const getObjectURL = require('./MetadataScan/getObjectURL');
+const { BucketReader } = require('./MetadataScan/BucketReader');
+const { parseKey } = require('./MetadataScan/versionedKeys');
 const getBucketdURL = require('./MetadataScan/getBucketdURL');
 const FindDuplicateSproxydKeys = require('./MetadataScan/FindDuplicateSproxydKeys');
 const validateLocations = require('./MetadataScan/validateLocations');
@@ -220,14 +222,16 @@ function createScanContext(config, log, stdin, signal) {
     const httpAgent = new httpArsn.Agent({
         keepAlive: true,
     });
+    // options passed to httpRequest()
+    const requestOptions = { agent: httpAgent, signal };
     const ctx = {
         config,
         log,
         stdin,
         signal,
         httpAgent,
-        // options passed to httpRequest()
-        requestOptions: { agent: httpAgent, signal },
+        requestOptions,
+        bucketReader: new BucketReader(config.bucketdHostport, requestOptions, config.listingLimit),
         status: createScanStatus(config),
         remainingBuckets: config.buckets || [],
         sproxydAlias: undefined,
@@ -399,32 +403,6 @@ function raftSessionsToBuckets(ctx, cb) {
 }
 
 /**
- * Fetch the raw metadata blob of an object from bucketd
- *
- * @param {object} ctx - scan context
- * @param {string} bucket - bucket name
- * @param {string} objectKey - object key, may be a versioned key
- * @param {function} cb - callback(err, value): value is the metadata
- * blob as stored, not parsed, as it may not be valid JSON
- * @return {undefined}
- */
-function fetchObjectMetadata(ctx, bucket, objectKey, cb) {
-    const url = getBucketdURL(ctx.config.bucketdHostport, {
-        Bucket: bucket,
-        Key: objectKey,
-    });
-    httpRequest('GET', url, ctx.requestOptions, (err, res) => {
-        if (err) {
-            return cb(err);
-        }
-        if (res.statusCode !== 200) {
-            return cb(new Error(`GET ${url} returned status ${res.statusCode}`));
-        }
-        return cb(null, res.body);
-    });
-}
-
-/**
  * Report an object version whose metadata could not be parsed as a
  * JSON object, counted as scanned and as having truncated or
  * malformed metadata
@@ -577,7 +555,7 @@ function checkMetadata(ctx, bucket, key, value, md) {
  */
 function fetchAndCheckMetadata(ctx, bucket, key, cb) {
     const objectUrl = getObjectURL(bucket, key);
-    fetchObjectMetadata(ctx, bucket, key, (err, value) => {
+    ctx.bucketReader.getObjectMetadata(bucket, parseKey(key), (err, value) => {
         if (err instanceof AbortedError) {
             return cb(err);
         }
@@ -804,9 +782,9 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
 function listBucketIter(ctx, bucket, cb) {
     const { config, status, digestsStream } = ctx;
     const url = getBucketdURL(config.bucketdHostport, {
-        Bucket: bucket,
-        MaxKeys: config.listingLimit,
-        KeyMarker: status.KeyMarker,
+        bucket,
+        maxKeys: config.listingLimit,
+        marker: status.KeyMarker,
     });
     getJSON(ctx.requestOptions, url, (err, resp) => {
         if (err) {
