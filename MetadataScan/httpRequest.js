@@ -1,7 +1,7 @@
 const http = require('http');
 const { URL } = require('url');
 
-const { jsutil } = require('arsenal');
+const { jsutil } = require('@scality/arsenal');
 
 const AbortedError = require('./AbortedError');
 
