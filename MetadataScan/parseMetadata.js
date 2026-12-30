@@ -101,9 +101,29 @@ function isInfiniteVersionIdStub(md) {
     );
 }
 
+/**
+ * Replace the parsed version ID of a master key whose metadata has
+ * more than one "versionId" field, which is the last one, with the
+ * first one, assumed legit, to allow correct skipping of version keys
+ *
+ * @param {string} value - metadata blob
+ * @param {object} md - parsed metadata, updated with the first
+ * version ID if there are several
+ * @return {string[]} - version IDs found in the metadata blob
+ */
+function keepFirstVersionId(value, md) {
+    const versionIds = Array.from(value.matchAll(/"versionId":"([^"]*)"/g), match => match[1]);
+    if (versionIds.length > 1) {
+        // eslint-disable-next-line no-param-reassign
+        md.versionId = versionIds[0];
+    }
+    return versionIds;
+}
+
 module.exports = {
     isTruncatedJSONError,
     parseMetadata,
     hasTrailingWhitespace,
+    keepFirstVersionId,
     isInfiniteVersionIdStub,
 };

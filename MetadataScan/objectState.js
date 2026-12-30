@@ -1,4 +1,11 @@
+const { parseMetadata, keepFirstVersionId, isInfiniteVersionIdStub } = require('./parseMetadata');
+const ObjectLister = require('./ObjectLister');
+const { formatKey } = require('./versionedKeys');
 const getObjectURL = require('./getObjectURL');
+
+// number of times the keys of an object are read again if its master
+// key changes in the meantime
+const MAX_READ_ATTEMPTS = 5;
 
 /*
  * The state of an object holds what is needed to check the consistency
@@ -120,8 +127,114 @@ function findObjectIssues(bucket, state) {
     return issues;
 }
 
+/**
+ * Parse the metadata of a master key, without reporting its issues
+ *
+ * @param {string} value - metadata blob
+ * @return {object|undefined} - see getMasterInfo(), undefined if the
+ * metadata is invalid
+ */
+function parseMaster(value) {
+    const { md, error } = parseMetadata(value);
+    if (error || value === '{}' || isInfiniteVersionIdStub(md)) {
+        return undefined;
+    }
+    keepFirstVersionId(value, md);
+    return getMasterInfo(md);
+}
+
+/**
+ * List the first keys of an object: its master key, null key and latest
+ * version
+ *
+ * @param {BucketReader} bucketReader - lists the keys
+ * @param {string} bucket - bucket name
+ * @param {string} vFormat - versioning key format of the bucket
+ * @param {string} objectKey - object key
+ * @param {function} cb - callback(err, state)
+ * @return {undefined}
+ */
+function listFirstKeys(bucketReader, bucket, vFormat, objectKey, cb) {
+    const lister = new ObjectLister(bucketReader, bucket, {
+        vFormat,
+        // "\x01" follows the "\0" separator of versioned keys
+        range: { gte: objectKey, lt: `${objectKey}\x01` },
+        maxKeys: 3,
+    });
+    lister.next((err, page) => {
+        if (err) {
+            return cb(err);
+        }
+        if (page.chunks.length === 0) {
+            return cb(null, { objectKey });
+        }
+        const { object, versions } = page.chunks[0];
+        if (object.master) {
+            object.masterInfo = parseMaster(object.master.value);
+            updateHasMasterVersion(object, versions);
+        }
+        return cb(null, object);
+    });
+}
+
+/**
+ * Read the current state of an object, to check again an object whose
+ * keys were not listed all at once: they may have been listed in
+ * different states if the object was updated in the meantime
+ *
+ * The keys are listed rather than requested one by one: a listing reads
+ * a single state of the object, and finds versions not known yet. Only
+ * the version of the master key may need a second listing: if it is not
+ * found, the state is valid only if the master key is still the same.
+ *
+ * @param {BucketReader} bucketReader - lists the keys
+ * @param {string} bucket - bucket name
+ * @param {string} vFormat - versioning key format of the bucket
+ * @param {string} objectKey - object key
+ * @param {function} cb - callback(err, state): state is the object
+ * state, see above, or null if the master key changed on each attempt
+ * @return {undefined}
+ */
+function readObjectState(bucketReader, bucket, vFormat, objectKey, cb) {
+    const checkMasterVersion = (state, attempt) => {
+        if (!isMasterVersionMissing(state)) {
+            return cb(null, state);
+        }
+        const { versionId } = state.masterInfo;
+        const masterVersionKey = formatKey(objectKey, versionId);
+        const lister = new ObjectLister(bucketReader, bucket, {
+            vFormat,
+            range: { gte: masterVersionKey, lte: masterVersionKey },
+        });
+        return lister.next((err, page) => {
+            if (err) {
+                return cb(err);
+            }
+            if (page.chunks.length > 0) {
+                return cb(null, { ...state, hasMasterVersion: true });
+            }
+            return listFirstKeys(bucketReader, bucket, vFormat, objectKey, (listErr, newState) => {
+                if (listErr) {
+                    return cb(listErr);
+                }
+                if (isMasterVersionMissing(newState) && newState.masterInfo.versionId === versionId) {
+                    return cb(null, newState);
+                }
+                if (attempt === MAX_READ_ATTEMPTS) {
+                    return cb(null, null);
+                }
+                return checkMasterVersion(newState, attempt + 1);
+            });
+        });
+    };
+    listFirstKeys(bucketReader, bucket, vFormat, objectKey, (err, state) =>
+        err ? cb(err) : checkMasterVersion(state, 1),
+    );
+}
+
 module.exports = {
     getMasterInfo,
     updateHasMasterVersion,
     findObjectIssues,
+    readObjectState,
 };

@@ -14,13 +14,23 @@ const { BucketReader, BucketDeletedError } = require('./MetadataScan/BucketReade
 const { parseKey, formatKey } = require('./MetadataScan/versionedKeys');
 const FindDuplicateSproxydKeys = require('./MetadataScan/FindDuplicateSproxydKeys');
 const validateLocations = require('./MetadataScan/validateLocations');
-const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = require('./MetadataScan/parseMetadata');
+const {
+    parseMetadata,
+    hasTrailingWhitespace,
+    keepFirstVersionId,
+    isInfiniteVersionIdStub,
+} = require('./MetadataScan/parseMetadata');
 const getJSON = require('./MetadataScan/getJSON');
 const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
 const createSproxydLocationResolver = require('./MetadataScan/createSproxydLocationResolver');
 const { isInternalBucket, isMpuPart } = require('./MetadataScan/internalBuckets');
 const ObjectLister = require('./MetadataScan/ObjectLister');
-const { getMasterInfo, updateHasMasterVersion, findObjectIssues } = require('./MetadataScan/objectState');
+const {
+    getMasterInfo,
+    updateHasMasterVersion,
+    findObjectIssues,
+    readObjectState,
+} = require('./MetadataScan/objectState');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
 const BlockDigestsStorage = require('./CompareRaftMembers/BlockDigestsStorage');
 const AbortedError = require('./utils/AbortedError');
@@ -312,6 +322,10 @@ that:
 8. master keys of null versions have no null key, as an object has at
    most one null version
 9. master keys with no "versionId" have no versioned key nor null key
+
+Issues found by checks 6 to 9 are only reported if a second check of
+the current keys of the object still finds them, as the object may have
+been updated while it was listed.
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
 (1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
@@ -796,25 +810,6 @@ function checkMetadataBlob(ctx, objectUrl, value, counters) {
 }
 
 /**
- * Replace the parsed version ID of a master key whose metadata has
- * more than one "versionId" field, which is the last one, with the
- * first one, assumed legit, to allow correct skipping of version keys
- *
- * @param {string} value - metadata blob
- * @param {object} md - parsed metadata, updated with the first
- * version ID if there are several
- * @return {string[]} - version IDs found in the metadata blob
- */
-function keepFirstVersionId(value, md) {
-    const versionIds = Array.from(value.matchAll(/"versionId":"([^"]*)"/g), match => match[1]);
-    if (versionIds.length > 1) {
-        // eslint-disable-next-line no-param-reassign
-        md.versionId = versionIds[0];
-    }
-    return versionIds;
-}
-
-/**
  * Report a master key whose metadata has more than one "versionId"
  * field, if it does, and keep the first one, see keepFirstVersionId():
  * the object is otherwise scanned normally
@@ -1296,32 +1291,62 @@ function fetchAndCheckObject(ctx, bucket, entry, cb) {
 }
 
 /**
- * Check the consistency between the keys of an object, once all its
+ * Check the consistency between the keys of objects, once all their
  * entries are processed, reporting the issues found
+ *
+ * Objects with issues are checked again from their current state, and
+ * only the issues found in that state are reported, see
+ * readObjectState().
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {object} state - object state, see objectState.js
+ * @param {object[]} states - object states, see objectState.js
+ * @param {function} cb - callback(err): err is a listing error, see
+ * BucketReader.listEntries()
  * @return {undefined}
  */
-function checkObjectKeys(ctx, bucket, state) {
-    const { config, log, status } = ctx;
-    const { objectKey, masterInfo, hasMasterVersion } = state;
-    // the latest null version is normally only stored in the master
-    // key, reported at the end of the scan
-    if (masterInfo && masterInfo.isNull && !masterInfo.isPHD && hasMasterVersion) {
-        ctx.nullVersionsWithVersionedKey += 1;
-        if (config.verbose) {
-            log.warn('null version stored both in master and versioned key found', {
-                objectUrl: getObjectURL(bucket, objectKey),
-                versionedKeyUrl: getObjectURL(bucket, objectKey, masterInfo.versionId),
-            });
+function checkObjectKeys(ctx, bucket, states, cb) {
+    const { bucketReader, bucketState, config, log, status } = ctx;
+    for (const { objectKey, masterInfo, hasMasterVersion } of states) {
+        // the latest null version is normally only stored in the master
+        // key, reported at the end of the scan
+        if (masterInfo && masterInfo.isNull && !masterInfo.isPHD && hasMasterVersion) {
+            ctx.nullVersionsWithVersionedKey += 1;
+            if (config.verbose) {
+                log.warn('null version stored both in master and versioned key found', {
+                    objectUrl: getObjectURL(bucket, objectKey),
+                    versionedKeyUrl: getObjectURL(bucket, objectKey, masterInfo.versionId),
+                });
+            }
         }
     }
-    for (const { counter, message, data } of findObjectIssues(bucket, state)) {
-        log.error(message, data);
-        status[counter] += 1;
-    }
+    async.mapLimit(
+        states.filter(state => findObjectIssues(bucket, state).length > 0),
+        config.workers,
+        ({ objectKey }, done) =>
+            readObjectState(bucketReader, bucket, bucketState.vFormat, objectKey, (err, state) => {
+                if (err) {
+                    return done(err);
+                }
+                if (!state) {
+                    log.warn('object with possible key issues not checked, as it is constantly updated', {
+                        objectUrl: getObjectURL(bucket, objectKey),
+                    });
+                    return done(null, []);
+                }
+                return done(null, findObjectIssues(bucket, state));
+            }),
+        (err, issues) => {
+            if (err) {
+                return cb(err);
+            }
+            for (const { counter, message, data } of issues.flat()) {
+                log.error(message, data);
+                status[counter] += 1;
+            }
+            return cb();
+        },
+    );
 }
 
 /**
@@ -1537,35 +1562,38 @@ function listBucketIter(ctx, bucket, cb) {
                 // only an AbortedError is passed here
                 return cb(tasksErr);
             }
-            if (ctx.digestsError) {
-                return cb(ctx.digestsError);
-            }
+            const listedObjects = [];
             for (const { object, versions, isLast } of chunks) {
                 updateHasMasterVersion(object, versions);
                 if (isLast) {
-                    // versioned keys are only listed in v0 format
-                    if (!isInternal && vFormat === BucketVersioningKeyFormat.v0) {
-                        checkObjectKeys(ctx, bucket, object);
-                    }
-                    if (isTruncated) {
-                        status.KeyMarker = object.objectKey;
-                    }
+                    listedObjects.push(object);
                 }
             }
-            if (digestsStream) {
-                digestEntries.forEach(entry => {
-                    if (entry) {
-                        const { key, value } = entry;
-                        digestsStream.write({ key: `${bucket}/${key}`, value });
-                    }
-                });
-            }
-            if (digestsStream && digestsStream.writableNeedDrain) {
-                // 'close' instead of 'drain' if the digests output failed
-                return waitForEvent(ctx, digestsStream, ['drain', 'close'],
-                    drainErr => cb(drainErr || ctx.digestsError, isTruncated));
-            }
-            return cb(null, isTruncated);
+            // versioned keys are only listed in v0 format
+            const objectsToCheck = !isInternal && vFormat === BucketVersioningKeyFormat.v0 ? listedObjects : [];
+            return checkObjectKeys(ctx, bucket, objectsToCheck, checkErr => {
+                if (checkErr || ctx.digestsError) {
+                    return cb(checkErr || ctx.digestsError);
+                }
+                if (isTruncated && listedObjects.length > 0) {
+                    status.KeyMarker = listedObjects[listedObjects.length - 1].objectKey;
+                }
+                if (digestsStream) {
+                    digestEntries.forEach(entry => {
+                        if (entry) {
+                            const { key, value } = entry;
+                            digestsStream.write({ key: `${bucket}/${key}`, value });
+                        }
+                    });
+                }
+                if (digestsStream && digestsStream.writableNeedDrain) {
+                    // 'close' instead of 'drain' if the digests output failed
+                    return waitForEvent(ctx, digestsStream, ['drain', 'close'], drainErr =>
+                        cb(drainErr || ctx.digestsError, isTruncated),
+                    );
+                }
+                return cb(null, isTruncated);
+            });
         });
     });
 }

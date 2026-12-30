@@ -451,6 +451,10 @@ that:
    most one null version
 9. master keys with no "versionId" have no versioned key nor null key
 
+Issues found by checks 6 to 9 are only reported if a second check of
+the current keys of the object still finds them, as the object may have
+been updated while it was listed.
+
 It can help to identify objects affected by one of S3C-2731, S3C-3778
 (1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
 

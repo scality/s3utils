@@ -31,14 +31,17 @@ class ObjectLister {
      * @param {object} options - options
      * @param {string} options.vFormat - versioning key format of the
      * bucket
-     * @param {object} [options.range] - range of keys to list, as { gt }
-     * or { gte }, defaults to the whole bucket
+     * @param {object} [options.range] - range of keys to list, with
+     * "gt", "gte", "lt" or "lte" attributes, defaults to the whole bucket
+     * @param {number} [options.maxKeys] - number of keys to list at a
+     * time, defaults to the listing limit of the bucket reader
      */
-    constructor(bucketReader, bucket, { vFormat, range = {} }) {
+    constructor(bucketReader, bucket, { vFormat, range = {}, maxKeys }) {
         this._bucketReader = bucketReader;
         this._bucket = bucket;
         this._vFormat = vFormat;
         this._range = range;
+        this._maxKeys = maxKeys;
         // chunk of the object whose next keys are yet to be listed, not
         // returned yet
         this._pendingChunk = null;
@@ -53,13 +56,24 @@ class ObjectLister {
      * @return {undefined}
      */
     next(cb) {
-        const params = { vFormat: this._vFormat, ...this._range };
+        const params = { vFormat: this._vFormat, maxKeys: this._maxKeys, ...this._range };
         this._bucketReader.listEntries(this._bucket, params, (err, page) => {
             if (err) {
                 return cb(err);
             }
             return cb(null, { chunks: this._processPage(page), isTruncated: page.isTruncated });
         });
+    }
+
+    /**
+     * Set the range of the next page, keeping its end
+     *
+     * @param {object} rangeStart - start of the range, as { gt } or { gte }
+     * @return {undefined}
+     */
+    _setNextRange(rangeStart) {
+        const { gt, gte, ...rangeEnd } = this._range;
+        this._range = { ...rangeStart, ...rangeEnd };
     }
 
     /**
@@ -93,7 +107,7 @@ class ObjectLister {
             return chunks;
         }
 
-        this._range = { gt: lastKey };
+        this._setNextRange({ gt: lastKey });
         const lastChunk = chunks.pop();
         if (!lastChunk) {
             return chunks;
@@ -106,7 +120,7 @@ class ObjectLister {
             // are listed together, as consecutive listings may see
             // different states of the bucket. Not when it starts the
             // page, for the listing to move forward.
-            this._range = { gte: lastChunk.object.objectKey };
+            this._setNextRange({ gte: lastChunk.object.objectKey });
         } else {
             this._pendingChunk = lastChunk;
         }

@@ -12,6 +12,7 @@ const {
     bucketdHostport,
     uniqueBucketName,
     createBucketWithObjects,
+    putObjectMD,
     putRawEntries,
     deleteBucket,
     getBucketRaftSession,
@@ -1045,6 +1046,32 @@ describe('metadataScan', () => {
                     nullKeyUrl: `s3://${bucket}/null-master?versionId=null`,
                 },
             ]);
+        });
+
+        it('should only report issues of keys still found when checking them again', async () => {
+            const keys = newSproxydKeys(2);
+            const bucket = await setupBucket(
+                {
+                    'fixed\0v1': objectMD([keys[0]], { versionId: 'v1' }),
+                    'orphan\0v1': objectMD([keys[1]], { versionId: 'v1' }),
+                },
+                { vFormat: 'v0' },
+            );
+            // the keys are listed before sproxyd keys are checked: write
+            // the missing master key in the meantime
+            fakeSproxyd.holdRequests(async () => {
+                const res = fakeSproxyd.heldResponses.pop();
+                await putObjectMD(bucket, 'fixed', objectMD([keys[0]], { versionId: 'v1' }));
+                res.writeHead(200).end();
+            });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+            expect(exitCode).toBe(112);
+            expect(status).toMatchObject({ objectsScanned: 2, objectsWithVersionWithoutMaster: 1 });
+            expect(
+                findLogs(logs, 'object versioned key without master key found').map(entry => entry.data.objectUrl),
+            ).toEqual([`s3://${bucket}/orphan`]);
         });
 
         it('should count null versions stored both in master and versioned keys', async () => {
