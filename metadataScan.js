@@ -285,7 +285,7 @@ function setupFromUrl(ctx, fromUrl) {
     }
     ctx.remainingBuckets = ctx.remainingBuckets.slice(bucketIndex);
     const encodedKey = trimmed.slice(bucket.length + 1);
-    ctx.status.KeyMarker = decodeURI(encodedKey);
+    ctx.status.KeyMarker = decodeURIComponent(encodedKey);
 }
 
 /**

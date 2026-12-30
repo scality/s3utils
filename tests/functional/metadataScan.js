@@ -17,6 +17,7 @@ const {
     getBucketRaftSession,
 } = require('../utils/BucketdSetup');
 const FakeSproxyd = require('../utils/FakeSproxyd');
+const getObjectURL = require('../../MetadataScan/getObjectURL');
 
 jest.setTimeout(60000);
 
@@ -909,6 +910,26 @@ describe('metadataScan', () => {
             // "c" in bucket2, then all 3 objects of bucket3
             expect(status.objectsScanned).toBe(4);
             expect(getScannedBuckets(logs)).toEqual([bucket2, bucket3]);
+        });
+
+        it('should resume from a --from-url key with URL-encoded characters', async () => {
+            const bucket = await setupBucket({
+                'dir$1/a': objectMD(newSproxydKeys(1)),
+                'dir$1/b': objectMD(newSproxydKeys(1)),
+                'dir$1/c': objectMD(newSproxydKeys(1)),
+            });
+
+            const { status, exitCode } = await runScan([
+                '--buckets',
+                bucket,
+                '--from-url',
+                // as logged by the scan
+                getObjectURL(bucket, 'dir$1/b'),
+            ]);
+
+            expect(exitCode).toBe(0);
+            // "dir$1/c"
+            expect(status.objectsScanned).toBe(1);
         });
 
         it('should skip buckets that do not exist', async () => {
