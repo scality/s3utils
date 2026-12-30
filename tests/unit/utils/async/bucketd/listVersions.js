@@ -1,12 +1,12 @@
-jest.mock('../../../../../utils/async/httpRequest');
+jest.mock('../../../../../utils/async/httpRequestWithRetries');
 
-const httpRequest = require('../../../../../utils/async/httpRequest');
+const httpRequestWithRetries = require('../../../../../utils/async/httpRequestWithRetries');
 const listVersions = require('../../../../../utils/async/bucketd/listVersions');
 
 const BUCKETD_HOSTPORT = 'localhost:9000';
 const BUCKET = 'test-bucket';
 
-// Build a fake httpRequest response object
+// Build a fake httpRequestWithRetries response object
 function fakeResponse(statusCode, body) {
     return { statusCode, body: JSON.stringify(body) };
 }
@@ -45,8 +45,8 @@ async function collectAll(gen) {
 
 // Declare the exact sequence of HTTP exchanges expected during a test.
 //
-// Each exchange is { url, status, body?, retryParams? }. The mock validates
-// that every httpRequest call is a GET that hits the declared URL in order
+// Each exchange is { url, status, body?, retry? }. The mock validates
+// that every httpRequestWithRetries call is a GET that hits the declared URL in order
 // and returns the declared status code and (optionally) JSON-serialised body.
 //
 // After the code under test runs, call mock.assertAllConsumed() to verify
@@ -61,23 +61,21 @@ async function collectAll(gen) {
 //   mock.assertAllConsumed();
 function mockHttpExchanges(exchanges) {
     let callIndex = 0;
-    httpRequest.mockImplementation((method, url, retryParams) => {
+    httpRequestWithRetries.mockImplementation((method, url, { retry }) => {
         const exchange = exchanges[callIndex];
         if (!exchange) {
-            throw new Error(
-                `Unexpected httpRequest call #${callIndex + 1}: ${method} ${url}`,
-            );
+            throw new Error(`Unexpected httpRequestWithRetries call #${callIndex + 1}: ${method} ${url}`);
         }
         expect(method).toBe('GET');
         expect(url).toBe(exchange.url);
-        expect(retryParams).toStrictEqual(exchange.retryParams);
+        expect(retry).toStrictEqual(exchange.retry);
         callIndex++;
         const body = exchange.body !== undefined ? JSON.stringify(exchange.body) : '';
         return Promise.resolve({ statusCode: exchange.status, body });
     });
     return {
         assertAllConsumed() {
-            expect(httpRequest).toHaveBeenCalledTimes(exchanges.length);
+            expect(httpRequestWithRetries).toHaveBeenCalledTimes(exchanges.length);
         },
     };
 }
@@ -112,7 +110,7 @@ beforeEach(() => {
 describe('listVersions', () => {
     describe('basic listing', () => {
         test('empty bucket yields nothing', async () => {
-            httpRequest.mockResolvedValueOnce(fakeResponse(200, listingPage()));
+            httpRequestWithRetries.mockResolvedValueOnce(fakeResponse(200, listingPage()));
 
             const items = await collectAll(listVersions(BUCKETD_HOSTPORT, BUCKET));
             expect(items).toHaveLength(0);
@@ -245,13 +243,13 @@ describe('listVersions', () => {
             expect(items[2]).toMatchObject({ key: 'key3', versionId: 'vid3' });
         });
 
-        test('retry option is forwarded to httpRequest', async () => {
+        test('retry option is forwarded to httpRequestWithRetries', async () => {
             const mock = mockHttpExchanges([
                 {
                     url: listingUrl(),
                     status: 200,
                     body: listingPage(),
-                    retryParams: {
+                    retry: {
                         times: 5,
                         interval: 5000,
                     },
@@ -650,14 +648,14 @@ describe('listVersions', () => {
 
     describe('error handling', () => {
         test('throws when listing page returns non-200 status', async () => {
-            httpRequest.mockResolvedValueOnce(fakeResponse(500));
+            httpRequestWithRetries.mockResolvedValueOnce(fakeResponse(500));
 
             await expect(collectAll(listVersions(BUCKETD_HOSTPORT, BUCKET)))
                 .rejects.toThrow('returned status 500');
         });
 
         test('skips entries with malformed (non-JSON) metadata in listing response', async () => {
-            httpRequest.mockResolvedValueOnce(
+            httpRequestWithRetries.mockResolvedValueOnce(
                 fakeResponse(
                     200,
                     listingPage({

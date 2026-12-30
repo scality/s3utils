@@ -1,8 +1,8 @@
 const async = require('async');
-const http = require('http');
 const stream = require('stream');
 const { http: httpArsn } = require('httpagent');
 
+const httpRequest = require('../utils/httpRequest');
 const RaftOplogStream = require('./RaftOplogStream');
 
 const DEFAULT_MAX_BUFFERED_ENTRIES = 10000;
@@ -190,28 +190,20 @@ class DiffStreamOplogFilter extends stream.Transform {
     }
 
     _requestWrapper(reqParams, cb) {
-        const req = http.request({
-            hostname: this.bucketdHost,
-            port: this.bucketdPort,
-            agent: httpAgent,
-            ...reqParams,
-        }, res => {
-            const chunks = [];
-            res.on('data', chunk => chunks.push(chunk));
-            res.once('end', () => {
-                if (res.statusCode === 404) {
-                    return cb();
-                }
-                const body = chunks.join('');
-                if (res.statusCode !== 200) {
-                    return cb(new Error(`GET ${reqParams.path} returned status ${res.statusCode}`));
-                }
-                return cb(null, { statusCode: 200, body });
-            });
-            res.once('error', err => cb(err));
+        const { method, path } = reqParams;
+        const url = `http://${this.bucketdHost}:${this.bucketdPort}${path}`;
+        httpRequest(method, url, { agent: httpAgent }, (err, res) => {
+            if (err) {
+                return cb(err);
+            }
+            if (res.statusCode === 404) {
+                return cb();
+            }
+            if (res.statusCode !== 200) {
+                return cb(new Error(`GET ${path} returned status ${res.statusCode}`));
+            }
+            return cb(null, { statusCode: res.statusCode, body: res.body });
         });
-        req.once('error', err => cb(err));
-        req.end();
     }
 
     _fetchBucketRaftSessionId(bucketName, cb) {

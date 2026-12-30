@@ -1,67 +1,81 @@
-
-
 const http = require('http');
-const async = require('async');
-const { http: httpArsn } = require('httpagent');
-const werelogs = require('werelogs');
+const https = require('https');
 
-const log = new werelogs.Logger('s3utils:httpRequest');
-
-const httpAgent = new httpArsn.Agent({
-    keepAlive: true,
-});
+const AbortedError = require('../AbortedError');
 
 /**
- * Makes an HTTP request and returns the response with the full body
- * buffered in res.body.
+ * Add context to an error, keeping its code, e.g. "ECONNREFUSED"
  *
- * @param {string} method - HTTP method (e.g. 'GET', 'DELETE')
- * @param {string} url - full URL to request
- * @param {object} [retryParams] - if provided, failed requests are retried
- *   via async.retry with these params (e.g. { times: 100, interval: 5000 });
- *   both network errors and 5xx responses are treated as retryable failures
- * @returns {Promise<http.IncomingMessage>} response object with body in res.body
+ * @param {string} message - message to prepend
+ * @param {Error} err - original error
+ * @return {Error} - error with context
  */
-function httpRequest(method, url, retryParams) {
-    async function attempt() {
-        const res = await new Promise((resolve, reject) => {
-            const urlObj = new URL(url);
-            const req = http.request(
+function wrapError(message, err) {
+    const wrappedErr = new Error(`${message}: ${err.message}`, { cause: err });
+    wrappedErr.code = err.code;
+    return wrappedErr;
+}
+
+/**
+ * Send an HTTP or HTTPS request and read its response body, whatever
+ * the response status
+ *
+ * @param {string} method - HTTP method
+ * @param {string} url - request URL
+ * @param {object} [options] - request options
+ * @param {http.Agent|https.Agent} [options.agent] - agent, whose
+ * protocol takes precedence over the one of the URL
+ * @param {AbortSignal} [options.signal] - signal aborting the request
+ * @param {object} [options.headers] - request headers
+ * @param {string|Buffer} [options.body] - request body
+ * @return {Promise<http.IncomingMessage>} - response, with its body as
+ * a string in res.body, except for HEAD requests
+ * @throws {AbortedError} - if the request got aborted by the signal
+ */
+async function httpRequest(method, url, { agent, signal, headers, body } = {}) {
+    const urlObj = new URL(url);
+    const { protocol } = agent || urlObj;
+    const transport = protocol === 'https:' ? https : http;
+    try {
+        return await new Promise((resolve, reject) => {
+            const req = transport.request(
                 {
                     hostname: urlObj.hostname,
                     port: urlObj.port,
                     path: `${urlObj.pathname}${urlObj.search}`,
                     method,
-                    agent: httpAgent,
+                    agent,
+                    signal,
+                    headers,
                 },
-                r => {
+                res => {
+                    if (method === 'HEAD') {
+                        resolve(res);
+                        return;
+                    }
                     const chunks = [];
-                    r.on('data', chunk => chunks.push(chunk));
-                    r.once('end', () => {
+                    res.on('data', chunk => chunks.push(chunk));
+                    res.once('end', () => {
+                        // decode the whole body at once, as chunks may
+                        // split multi-byte characters
                         // eslint-disable-next-line no-param-reassign
-                        r.body = chunks.join('');
-                        log.trace('received HTTP response', { method, url, statusCode: r.statusCode });
-                        resolve(r);
+                        res.body = Buffer.concat(chunks).toString();
+                        resolve(res);
                     });
-                    r.once('error', err =>
-                        reject(new Error('error reading response from HTTP request ' + `to ${url}: ${err.message}`)),
+                    res.once('error', err =>
+                        reject(wrapError(`error reading response from HTTP request to ${url}`, err)),
                     );
                 },
             );
-            req.once('error', err => reject(new Error(`error sending HTTP request to ${url}: ${err.message}`)));
-            log.trace('sending HTTP request', { method, url });
-            req.end();
+            req.once('error', err => reject(wrapError(`error sending HTTP request to ${url}`, err)));
+            req.end(body || undefined);
         });
-        if (res.statusCode >= 500) {
-            throw new Error(`${method} ${url} returned status ${res.statusCode}`);
+    } catch (err) {
+        if (signal && signal.aborted) {
+            throw new AbortedError();
         }
-        return res;
+        throw err;
     }
-
-    if (retryParams) {
-        return async.retry(retryParams, attempt);
-    }
-    return attempt();
 }
 
 module.exports = httpRequest;

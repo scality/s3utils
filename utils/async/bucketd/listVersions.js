@@ -2,7 +2,7 @@
 
 const werelogs = require('werelogs');
 
-const httpRequest = require('../httpRequest');
+const httpRequestWithRetries = require('../httpRequestWithRetries');
 
 const log = new werelogs.Logger('s3utils:listVersions');
 
@@ -26,10 +26,10 @@ const log = new werelogs.Logger('s3utils:listVersions');
  * @param {string} key - object key
  * @param {string} versionId - version ID from the listing entry
  * @param {object} listingParsedMd - parsed metadata from the listing entry
- * @param {object} [retryParams] - retry parameters forwarded to httpRequest
+ * @param {object} [retry] - retry parameters forwarded to httpRequestWithRetries
  * @returns {Promise<object|null>} full metadata object, or null if not found/skipped
  */
-async function fetchFullObjectMetadata(bucketdHostport, bucket, key, versionId, listingParsedMd, retryParams) {
+async function fetchFullObjectMetadata(bucketdHostport, bucket, key, versionId, listingParsedMd, retry) {
     const baseUrl = `http://${bucketdHostport}/default/bucket/${bucket}/${
         encodeURIComponent(key)}`;
 
@@ -49,7 +49,7 @@ async function fetchFullObjectMetadata(bucketdHostport, bucket, key, versionId, 
 
     if (versionId === 'null') {
         // Non-versioned object: fetch without versionId param
-        const res = await httpRequest('GET', baseUrl, retryParams);
+        const res = await httpRequestWithRetries('GET', baseUrl, { retry });
         const fullMd = parseResponse(baseUrl, res);
         if (fullMd === null) {
             return null; // 404: object is gone
@@ -63,7 +63,7 @@ async function fetchFullObjectMetadata(bucketdHostport, bucket, key, versionId, 
 
     // Versioned object: try the primary URL first
     const primaryUrl = `${baseUrl}?versionId=${encodeURIComponent(versionId)}`;
-    const res = await httpRequest('GET', primaryUrl, retryParams);
+    const res = await httpRequestWithRetries('GET', primaryUrl, { retry });
     if (res.statusCode === 200) {
         return parseResponse(primaryUrl, res);
     }
@@ -76,7 +76,7 @@ async function fetchFullObjectMetadata(bucketdHostport, bucket, key, versionId, 
         return null;
     }
     for (const altUrl of [baseUrl, `${baseUrl}?versionId=null`]) {
-        const altRes = await httpRequest('GET', altUrl, retryParams);
+        const altRes = await httpRequestWithRetries('GET', altUrl, { retry });
         const altMd = parseResponse(altUrl, altRes);
         if (altMd !== null && altMd.versionId === versionId) {
             return altMd;
@@ -108,8 +108,8 @@ async function fetchFullObjectMetadata(bucketdHostport, bucket, key, versionId, 
  *   (exclusive); defaults to the beginning of the bucket
  * @param {string} [options.versionIdMarker] - resume listing from this
  *   version ID marker, used together with keyMarker
- * @param {object} [options.retry] - if provided, passed as retryParams to
- *   httpRequest to retry on network errors and 5xx responses
+ * @param {object} [options.retry] - if provided, passed to
+ *   httpRequestWithRetries to retry on network errors and 5xx responses
  *   (e.g. { times: 100, interval: 5000 }); by default requests are not retried
  * @returns {AsyncGenerator<{key: string, versionId: string, value: object}>}
  *   async generator yielding one entry per version
@@ -135,7 +135,7 @@ async function* listVersions(bucketdHostport, bucket, {
             }&keyMarker=${encodeURIComponent(keyMarker)}`
             + `&versionIdMarker=${encodeURIComponent(versionIdMarker)}`;
 
-        const res = await httpRequest('GET', url, retry);
+        const res = await httpRequestWithRetries('GET', url, { retry });
         if (res.statusCode !== 200) {
             throw new Error(`GET ${url} returned status ${res.statusCode}`);
         }

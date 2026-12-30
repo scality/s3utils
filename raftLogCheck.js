@@ -1,7 +1,7 @@
-const http = require('http');
-const https = require('https');
 const async = require('async');
 const werelogs = require('werelogs');
+
+const httpRequest = require('./utils/httpRequest');
 
 const logLevel = Number.parseInt(process.env.DEBUG, 10) === 1 ? 'debug' : 'info';
 const loggerConfig = {
@@ -41,18 +41,18 @@ const raftSession = myArgs[2];
 
 function getUrl(url, cb) {
     log.debug('url', { url });
-    const transport = useHttps ? https : http;
-    transport.get(url, res => {
-        const body = [];
-        res.on('data', chunk => body.push(chunk));
-        res.on('end', () => {
-            try {
-                return cb(null, JSON.parse(body.join('')));
-            } catch (err) {
-                return cb(err);
-            }
-        });
-    }).on('error', err => (cb(err)));
+    httpRequest('GET', url, {}, (err, res) => {
+        if (err) {
+            return cb(err);
+        }
+        let body;
+        try {
+            body = JSON.parse(res.body);
+        } catch (parseErr) {
+            return cb(parseErr);
+        }
+        return cb(null, body);
+    });
 }
 
 function compareWithLeaderLog(leaderLog, connected, seq, cb) {

@@ -3,7 +3,7 @@ const async = require('async');
 
 const werelogs = require('werelogs');
 
-const httpRequest = require('./utils/async/httpRequest');
+const httpRequestWithRetries = require('./utils/async/httpRequestWithRetries');
 const listVersions = require('./utils/async/bucketd/listVersions');
 
 const DEFAULT_LISTING_PAGE_SIZE = 1000;
@@ -148,7 +148,7 @@ let sproxydAlias;
 
 async function getSproxydAlias() {
     const url = `http://${SPROXYD_HOSTPORT}/.conf`;
-    const res = await httpRequest('GET', url, RETRY_PARAMS);
+    const res = await httpRequestWithRetries('GET', url, { retry: RETRY_PARAMS });
     if (res.statusCode !== 200) {
         throw new Error(`GET ${url} returned status ${res.statusCode}`);
     }
@@ -164,7 +164,7 @@ async function raftSessionsToBuckets() {
     await Promise.all(
         rsList.map(async rs => {
             const url = `http://${BUCKETD_HOSTPORT}/_/raft_sessions/${rs}/bucket`;
-            const res = await httpRequest('GET', url, RETRY_PARAMS);
+            const res = await httpRequestWithRetries('GET', url, { retry: RETRY_PARAMS });
             if (res.statusCode !== 200) {
                 throw new Error(`GET ${url} returned status ${res.statusCode}`);
             }
@@ -187,7 +187,7 @@ const OVERVIEW_KEY_PREFIX = 'overview..|..';
  * @param {Set<string>} uploadIds - set to populate with found upload IDs
  * @param {object} [options] - listing options
  * @param {number} [options.pageSize=1000] - number of keys per listing page
- * @param {object} [options.retry] - retry parameters forwarded to httpRequest
+ * @param {object} [options.retry] - retry parameters forwarded to httpRequestWithRetries
  *   (e.g. { times: 100, interval: 5000 })
  * @returns {Promise<void>} resolves when all overview keys have been scanned
  */
@@ -200,7 +200,7 @@ async function getUploadIdsWithOverview(bucketdHostport, shadowBucket, uploadIds
             `?prefix=${encodeURIComponent(OVERVIEW_KEY_PREFIX)}&maxKeys=${pageSize}` +
             `&marker=${encodeURIComponent(marker)}`;
 
-        const res = await httpRequest('GET', url, retry);
+        const res = await httpRequestWithRetries('GET', url, { retry });
         if (res.statusCode === 404) {
             break;
         }
@@ -230,7 +230,7 @@ async function getUploadIdsWithOverview(bucketdHostport, shadowBucket, uploadIds
  *   key and should be skipped
  * @param {object} [options] - listing options
  * @param {number} [options.pageSize=1000] - number of keys per listing page
- * @param {object} [options.retry] - retry parameters forwarded to httpRequest
+ * @param {object} [options.retry] - retry parameters forwarded to httpRequestWithRetries
  *   (e.g. { times: 100, interval: 5000 })
  * @returns {Promise<object>} map of the form
  *   { [uploadId]: { partKeys: string[], sproxydKeys: Set<string> } }
@@ -245,7 +245,7 @@ async function collectOrphanParts(bucketdHostport, shadowBucket, uploadIdsWithOv
             `?maxKeys=${pageSize}` +
             `&marker=${encodeURIComponent(partsMarker)}`;
 
-        const res = await httpRequest('GET', url, retry);
+        const res = await httpRequestWithRetries('GET', url, { retry });
         if (res.statusCode === 404) {
             break;
         }
@@ -314,7 +314,7 @@ async function collectOrphanParts(bucketdHostport, shadowBucket, uploadIdsWithOv
  * @param {string} shadowBucket - MPU shadow bucket name to scan
  * @param {object} [options] - listing options
  * @param {number} [options.pageSize=1000] - number of keys per listing page
- * @param {object} [options.retry] - retry parameters forwarded to httpRequest
+ * @param {object} [options.retry] - retry parameters forwarded to httpRequestWithRetries
  *   (e.g. { times: 100, interval: 5000 })
  * @returns {Promise<object>} map of the form
  *   { [uploadId]: { partKeys: string[], sproxydKeys: Set<string> } }
@@ -365,14 +365,14 @@ async function buildOrphanMap(bucketdHostport, shadowBucket, { pageSize = 1000, 
  * @param {string} shadowBucket - MPU shadow bucket name
  * @param {{partKeys: string[]}} orphanEntry - orphan entry with part keys to delete
  * @param {Set<string>} keysToDelete - sproxyd keys to delete
- * @param {object} [retry] - retry parameters forwarded to httpRequest
+ * @param {object} [retry] - retry parameters forwarded to httpRequestWithRetries
  * @returns {Promise<void>} resolves when all deletions have been attempted
  */
 async function cleanupOrphanEntry(reqLogger, bucketdHostport, sproxydHostport, shadowBucket, orphanEntry, keysToDelete, retry) {
     for (const sproxydKey of keysToDelete) {
         const sproxydUrl = `http://${sproxydHostport}/${sproxydAlias}/${sproxydKey}`;
         try {
-            const res = await httpRequest('DELETE', sproxydUrl, retry);  
+            const res = await httpRequestWithRetries('DELETE', sproxydUrl, { retry });
             if (res.statusCode !== 200) {
                 reqLogger.error('failed to delete orphaned sproxyd key', {
                     sproxydKey, error: { statusCode: res.statusCode },
@@ -391,7 +391,7 @@ async function cleanupOrphanEntry(reqLogger, bucketdHostport, sproxydHostport, s
         const partUrl = `http://${bucketdHostport}/default/bucket/${shadowBucket}/${
             encodeURIComponent(partKey)}`;
         try {
-            const res = await httpRequest('DELETE', partUrl, retry);  
+            const res = await httpRequestWithRetries('DELETE', partUrl, { retry });
             if (res.statusCode !== 200 && res.statusCode !== 404) {
                 reqLogger.error('failed to delete orphaned part metadata', {
                     partKey, error: { statusCode: res.statusCode },
@@ -421,7 +421,7 @@ async function cleanupOrphanEntry(reqLogger, bucketdHostport, sproxydHostport, s
  * @param {object} orphanMap - map of orphaned upload IDs (mutated in place)
  * @param {object} [options] - listing options
  * @param {number} [options.pageSize=1000] - number of keys per listing page
- * @param {object} [options.retry] - retry parameters forwarded to httpRequest
+ * @param {object} [options.retry] - retry parameters forwarded to httpRequestWithRetries
  *   (e.g. { times: 100, interval: 5000 })
  * @returns {Promise<void>} resolves when all orphans have been processed
  */

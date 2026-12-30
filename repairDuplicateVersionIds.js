@@ -2,10 +2,8 @@
 const async = require('async');
 const readline = require('readline');
 const { Logger } = require('werelogs');
-const {
-    httpRequest,
-    putObjectMetadata,
-} = require('./repairDuplicateVersionsSuite');
+const { bucketdAgent, putObjectMetadata } = require('./repairDuplicateVersionsSuite');
+const httpRequest = require('./utils/httpRequest');
 
 const log = new Logger('s3utils:repairDuplicateVersionIds');
 
@@ -110,7 +108,7 @@ function fetchRawObjectMetadata(objectUrl, cb) {
     }
     const bucketAndObject = objectUrl.slice(5);
     const url = `${useHttps ? 'https' : 'http'}://${OBJECT_REPAIR_BUCKETD_HOSTPORT}/default/bucket/${bucketAndObject}`;
-    return httpRequest('GET', url, null, (err, res) => {
+    return httpRequest('GET', url, { agent: bucketdAgent }, (err, res) => {
         if (err) {
             return cb(err);
         }

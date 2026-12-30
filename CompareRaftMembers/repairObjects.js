@@ -1,14 +1,14 @@
 /* eslint-disable no-console */
 
 const async = require('async');
-const http = require('http');
 const jsonStream = require('JSONStream');
 const { http: httpArsn } = require('httpagent');
 
 const { Logger } = require('werelogs');
-const { jsutil, errors, versioning } = require('arsenal');
+const { errors, versioning } = require('arsenal');
 
 const getBucketdURL = require('../MetadataScan/getBucketdURL');
+const httpRequest = require('../utils/httpRequest');
 const getRepairStrategy = require('./RepairObjects/getRepairStrategy');
 
 const VID_SEP = versioning.VersioningConstants.VersionId.Separator;
@@ -79,41 +79,9 @@ const retryParams = {
     ),
 };
 
-function httpRequest(method, url, requestBody, cb) {
-    const cbOnce = jsutil.once(cb);
-    const urlObj = new URL(url);
-    const req = http.request({
-        hostname: urlObj.hostname,
-        port: urlObj.port,
-        path: `${urlObj.pathname}${urlObj.search}`,
-        method,
-        agent: httpAgent,
-    }, res => {
-        if (method === 'HEAD') {
-            return cbOnce(null, res);
-        }
-        const chunks = [];
-        res.on('data', chunk => chunks.push(chunk));
-        res.once('end', () => {
-            const body = chunks.join('');
-            // eslint-disable-next-line no-param-reassign
-            res.body = body;
-            return cbOnce(null, res);
-        });
-        res.once('error', err => cbOnce(new Error(
-            `error reading response from HTTP request to ${url}: ${err.message}`,
-        )));
-        return undefined;
-    });
-    req.once('error', err => cbOnce(new Error(
-        `error sending HTTP request to ${url}: ${err.message}`,
-    )));
-    req.end(requestBody || undefined);
-}
-
 function getSproxydAlias(cb) {
     const url = `http://${SPROXYD_HOSTPORT}/.conf`;
-    httpRequest('GET', url, null, (err, res) => {
+    httpRequest('GET', url, { agent: httpAgent }, (err, res) => {
         if (err) {
             return cb(err);
         }
@@ -141,7 +109,7 @@ function checkSproxydKeys(bucketdUrl, locations, cb) {
             async.retry(
                 retryParams,
                 reqDone =>
-                    httpRequest('HEAD', sproxydUrl, null, (err, res) => {
+                    httpRequest('HEAD', sproxydUrl, { agent: httpAgent }, (err, res) => {
                         if (err) {
                             log.error('sproxyd check error', {
                                 bucketdUrl,
@@ -195,7 +163,7 @@ function parseDiffKey(diffKey) {
 }
 
 function repairObjectMD(bucketdUrl, repairMd, cb) {
-    return httpRequest('POST', bucketdUrl, repairMd, (err, response) => {
+    return httpRequest('POST', bucketdUrl, { agent: httpAgent, body: repairMd }, (err, response) => {
         if (err) {
             log.error('HTTP request to repair object failed', {
                 bucketdUrl,
@@ -255,7 +223,7 @@ function repairDiffEntry(diffEntry, cb) {
                         return async.retry(
                             retryParams,
                             reqDone =>
-                                httpRequest('GET', url, null, (err, res) => {
+                                httpRequest('GET', url, { agent: httpAgent }, (err, res) => {
                                     if (err || (res.statusCode !== 200 && res.statusCode !== 404)) {
                                         log.error(
                                             'error during HTTP request to check object metadata prior to repair',
