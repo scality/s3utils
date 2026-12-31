@@ -880,7 +880,8 @@ function checkMetadata(ctx, bucket, entry, value, md) {
  * Fetch the metadata of a stored entry from bucketd and parse it
  *
  * If the metadata could not be fetched or is not a valid JSON object,
- * the entry is reported and counted as scanned.
+ * the entry is reported and counted as scanned. A listed entry that no
+ * longer exists is ignored, as it was deleted during the scan.
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
@@ -889,7 +890,7 @@ function checkMetadata(ctx, bucket, entry, value, md) {
  * update, see OBJECT_COUNTERS
  * @param {function} cb - callback(err, md, value): err is only an
  * AbortedError; md is the parsed metadata, unset if the entry was
- * reported; value is the metadata blob
+ * reported or ignored; value is the metadata blob
  * @return {undefined}
  */
 function fetchAndParseMetadata(ctx, bucket, entry, counters, cb) {
@@ -897,6 +898,14 @@ function fetchAndParseMetadata(ctx, bucket, entry, counters, cb) {
     ctx.bucketReader.getObjectMetadata(bucket, entry, (err, value) => {
         if (err instanceof AbortedError) {
             return cb(err);
+        }
+        // keys given as input may never have existed, so they are
+        // still reported
+        if (err && err.statusCode === 404 && !ctx.config.keysFromStdin) {
+            if (ctx.config.verbose) {
+                ctx.log.info('object deleted since it was listed', { objectUrl });
+            }
+            return cb();
         }
         if (err) {
             ctx.log.error('error fetching object metadata', {
@@ -920,7 +929,8 @@ function fetchAndParseMetadata(ctx, bucket, entry, counters, cb) {
  * checks on it, reporting the issues found
  *
  * If the metadata could not be fetched or is invalid, the entry is
- * counted as scanned, even if already counted with its master key.
+ * counted as scanned, even if already counted with its master key,
+ * unless it was deleted since it was listed.
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name

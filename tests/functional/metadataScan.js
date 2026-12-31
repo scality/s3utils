@@ -1642,6 +1642,33 @@ describe('metadataScan', () => {
             });
         });
 
+        it('should ignore objects trimmed from the listing and deleted before their metadata is fetched', async () => {
+            const bucket = await setupBucket({
+                'big-mpu': mpuObjectMD(newSproxydKeys(200)),
+                // checked before the big MPU with a single worker
+                'a-small': objectMD(newSproxydKeys(1)),
+            });
+            fakeSproxyd.holdRequests(async (req, res) => {
+                await deleteObjectMD(bucket, 'big-mpu');
+                res.writeHead(200).end();
+            });
+
+            const { status, exitCode, logs } = await runScan([
+                '--buckets',
+                bucket,
+                '--check-missing-sproxyd-keys',
+                '--workers',
+                '1',
+                '--verbose',
+            ]);
+
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({ objectsScanned: 1, objectsErrors: 0 });
+            expect(findLogs(logs, 'object deleted since it was listed').map(entry => entry.data)).toMatchObject([
+                { objectUrl: `s3://${bucket}/big-mpu` },
+            ]);
+        });
+
         it('should fail when the sproxyd configuration cannot be fetched', async () => {
             fakeSproxyd.confStatus = 500;
             const bucket = await setupBucket({
