@@ -779,6 +779,150 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
     });
 }
 
+/**
+ * Parse the metadata of a listed object key and check it, reporting the
+ * issues found
+ *
+ * Entries whose location may have been trimmed are only parsed: they
+ * are to be checked from their fetched metadata, so that issues are
+ * reported once.
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} entry - listing entry, as { key, value }
+ * @return {object|null} - parsed metadata, or null if the entry is not
+ * to be checked further
+ */
+function parseListedEntry(ctx, bucket, { key, value }) {
+    const objectUrl = getObjectURL(bucket, key);
+    const parseResult = parseMetadata(value);
+    if (parseResult.error) {
+        reportMetadataParseError(ctx, objectUrl, value, parseResult);
+        ctx.findDuplicateSproxydKeys.skipVersion();
+        return null;
+    }
+    const { md } = parseResult;
+    if (!mayHaveTrimmedLocation(md) && !checkMetadata(ctx, bucket, key, value, md)) {
+        ctx.findDuplicateSproxydKeys.skipVersion();
+        return null;
+    }
+    return md;
+}
+
+/**
+ * Check the data of a listed object version, from its fetched metadata
+ * if its location may have been trimmed
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} entry - listing entry, as { key, value }
+ * @param {object} md - parsed metadata of the entry
+ * @param {string} digestKey - key of the version in the listing digests
+ * @param {function} cb - callback(err, digestEntry): err is only an
+ * AbortedError, digestEntry is the { key, value } entry to add to the
+ * listing digests, if any
+ * @return {undefined}
+ */
+function checkListedVersion(ctx, bucket, { key, value }, md, digestKey, cb) {
+    if (mayHaveTrimmedLocation(md)) {
+        return fetchAndCheckObject(ctx, bucket, key, (err, location) => {
+            if (err) {
+                return cb(err);
+            }
+            if (location && ctx.digestsStream) {
+                // thanks to preservation of JS object attribute
+                // order, we can attach the locations array and
+                // reconstruct the metadata blob to match what is
+                // stored in the DB on disk. This is needed for
+                // the block digests to have a chance to match.
+                const fullMdBlob = JSON.stringify(Object.assign(md, { location }));
+                return cb(null, { key: digestKey, value: fullMdBlob });
+            }
+            // if there was an error fetching locations, just ignore the entry
+            return cb();
+        });
+    }
+
+    const objectUrl = getObjectURL(bucket, key);
+    switch (getDataCheck(ctx, objectUrl, md)) {
+    case 'skip':
+        ctx.findDuplicateSproxydKeys.skipVersion();
+        return cb();
+    case 'empty':
+        ctx.findDuplicateSproxydKeys.skipVersion();
+        // empty objects should be included in the digest
+        return cb(null, { key: digestKey, value });
+    default:
+        // "locations": checked below
+        break;
+    }
+
+    return checkSproxydKeys(ctx, objectUrl, md.location, err => {
+        if (err) {
+            return cb(err);
+        }
+        return cb(null, { key: digestKey, value });
+    });
+}
+
+/**
+ * Check a listed master key
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} entry - listing entry, as { key, value }
+ * @param {function} cb - see checkListedVersion()
+ * @return {undefined}
+ */
+function processMasterKey(ctx, bucket, entry, cb) {
+    const { key, value } = entry;
+    const md = parseListedEntry(ctx, bucket, entry);
+    if (!md) {
+        return cb();
+    }
+    if (mayHaveTrimmedLocation(md)) {
+        // duplicate "versionId" fields are reported from the fetched
+        // metadata
+        keepFirstVersionId(value, md);
+    }
+    // set before any asynchronous call, as versioned keys are compared
+    // with it
+    ctx.lastMasterKey = key;
+    ctx.lastMasterVersionId = md.versionId;
+    const digestKey = md.versionId ? `${key}\0${md.versionId}` : key;
+    return checkListedVersion(ctx, bucket, entry, md, digestKey, cb);
+}
+
+/**
+ * Check a listed versioned key, or only its metadata if it is the same
+ * version as the master key
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} entry - listing entry, as { key, value }
+ * @param {function} cb - see checkListedVersion()
+ * @return {undefined}
+ */
+function processVersionedKey(ctx, bucket, entry, cb) {
+    const { key } = entry;
+    const md = parseListedEntry(ctx, bucket, entry);
+    if (!md) {
+        return cb();
+    }
+    const masterKey = key.slice(0, key.lastIndexOf('\0'));
+    if (masterKey === ctx.lastMasterKey && md.versionId === ctx.lastMasterVersionId) {
+        // its data is already checked from the master key, so skip it
+        ctx.findDuplicateSproxydKeys.skipVersion();
+        // its stored metadata is still to be checked, if not done above
+        // from the listing entry
+        if (mayHaveTrimmedLocation(md)) {
+            return fetchAndCheckMetadata(ctx, bucket, key, err => cb(err));
+        }
+        return cb();
+    }
+    return checkListedVersion(ctx, bucket, entry, md, key, cb);
+}
+
 function listBucketIter(ctx, bucket, cb) {
     const { config, status, digestsStream } = ctx;
     const url = getBucketdURL(config.bucketdHostport, {
@@ -796,128 +940,39 @@ function listBucketIter(ctx, bucket, cb) {
             return cb(err);
         }
         const { Contents, IsTruncated } = resp;
+        const tasks = Contents.filter(
+            ({ key }) => !key.startsWith(versioning.VersioningConstants.DbPrefixes.Replay),
+        ).map(entry => {
+            const processKey = entry.key.includes('\0') ? processVersionedKey : processMasterKey;
+            return done => processKey(ctx, bucket, entry, done);
+        });
 
-        return async.mapLimit(
-            Contents,
-            config.workers,
-            (item, itemDone) => {
-                if (item.key.startsWith(versioning.VersioningConstants.DbPrefixes.Replay)) {
-                    return itemDone();
-                }
-                const vidSepPos = item.key.lastIndexOf('\0');
-                const objectUrl = getObjectURL(bucket, item.key);
-                let digestKey = item.key;
-
-                const parseResult = parseMetadata(item.value);
-                if (parseResult.error) {
-                    reportMetadataParseError(ctx, objectUrl, item.value, parseResult);
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    return itemDone();
-                }
-                const { md } = parseResult;
-                // listing entries whose location may have been trimmed
-                // are checked from their fetched metadata, so that
-                // issues are reported once. Their version ID is still
-                // used to skip versioned keys, as fetching is
-                // asynchronous.
-                const fetchFullMetadata = mayHaveTrimmedLocation(md);
-                if (!fetchFullMetadata && !checkMetadata(ctx, bucket, item.key, item.value, md)) {
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    return itemDone();
-                }
-                if (vidSepPos === -1) {
-                    if (fetchFullMetadata) {
-                        // duplicate "versionId" fields are reported from
-                        // the fetched metadata
-                        keepFirstVersionId(item.value, md);
+        return async.parallelLimit(tasks, config.workers, (tasksErr, digestEntries) => {
+            if (tasksErr) {
+                // only an AbortedError is passed here
+                return cb(tasksErr);
+            }
+            if (ctx.digestsError) {
+                return cb(ctx.digestsError);
+            }
+            if (IsTruncated) {
+                status.KeyMarker = Contents[Contents.length - 1].key;
+            }
+            if (digestsStream) {
+                digestEntries.forEach(entry => {
+                    if (entry) {
+                        const { key, value } = entry;
+                        digestsStream.write({ key: `${bucket}/${key}`, value });
                     }
-                    ctx.lastMasterKey = item.key;
-                    ctx.lastMasterVersionId = md.versionId;
-                    if (md.versionId) {
-                        digestKey = `${item.key}\0${md.versionId}`;
-                    }
-                } else {
-                    const masterKey = item.key.slice(0, vidSepPos);
-                    if (masterKey === ctx.lastMasterKey && md.versionId === ctx.lastMasterVersionId) {
-                        // we have already processed this versioned key as
-                        // the master key, so skip it
-                        ctx.findDuplicateSproxydKeys.skipVersion();
-                        // its stored metadata is still to be checked,
-                        // if not done above from the listing entry
-                        if (fetchFullMetadata) {
-                            return fetchAndCheckMetadata(ctx, bucket, item.key, checkErr => itemDone(checkErr));
-                        }
-                        return itemDone();
-                    }
-                }
-
-                if (fetchFullMetadata) {
-                    return fetchAndCheckObject(ctx, bucket, item.key, (checkErr, location) => {
-                        if (checkErr) {
-                            return itemDone(checkErr);
-                        }
-                        if (location && digestsStream) {
-                            // thanks to preservation of JS object attribute
-                            // order, we can attach the locations array and
-                            // reconstruct the metadata blob to match what is
-                            // stored in the DB on disk. This is needed for
-                            // the block digests to have a chance to match.
-                            const fullMdBlob = JSON.stringify(Object.assign(md, { location }));
-                            return itemDone(null, { key: digestKey, value: fullMdBlob });
-                        }
-                        // if there was an error fetching locations, just ignore the entry
-                        return itemDone();
-                    });
-                }
-
-                switch (getDataCheck(ctx, objectUrl, md)) {
-                case 'skip':
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    return itemDone();
-                case 'empty':
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    // empty objects should be included in the digest,
-                    // hence returning their metadata to the map results
-                    return itemDone(null, { key: digestKey, value: item.value });
-                default:
-                    // "locations": checked below
-                    break;
-                }
-
-                return checkSproxydKeys(ctx, objectUrl, md.location, checkErr => {
-                    if (checkErr) {
-                        return itemDone(checkErr);
-                    }
-                    return itemDone(null, { key: digestKey, value: item.value });
                 });
-            },
-            (itemsErr, items) => {
-                if (itemsErr) {
-                    // only an AbortedError is passed here
-                    return cb(itemsErr);
-                }
-                if (ctx.digestsError) {
-                    return cb(ctx.digestsError);
-                }
-                if (IsTruncated) {
-                    status.KeyMarker = Contents[Contents.length - 1].key;
-                }
-                if (digestsStream) {
-                    items.forEach(item => {
-                        if (item) {
-                            const { key, value } = item;
-                            digestsStream.write({ key: `${bucket}/${key}`, value });
-                        }
-                    });
-                }
-                if (digestsStream && digestsStream.writableNeedDrain) {
-                    // 'close' instead of 'drain' if the digests output failed
-                    return waitForEvent(ctx, digestsStream, ['drain', 'close'],
-                        drainErr => cb(drainErr || ctx.digestsError, IsTruncated));
-                }
-                return cb(null, IsTruncated);
-            },
-        );
+            }
+            if (digestsStream && digestsStream.writableNeedDrain) {
+                // 'close' instead of 'drain' if the digests output failed
+                return waitForEvent(ctx, digestsStream, ['drain', 'close'],
+                    drainErr => cb(drainErr || ctx.digestsError, IsTruncated));
+            }
+            return cb(null, IsTruncated);
+        });
     });
 }
 
