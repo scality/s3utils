@@ -1978,7 +1978,9 @@ another version, particularly due to bug S3C-2731.
 The repair action consists of copying the data location that is
 duplicated to a new sproxyd key (or set of keys for MPU), and updating
 the metadata to reflect the new location, resulting in two valid
-versions with distinct data, though identical in content.
+versions with distinct data, though identical in content. If the
+repaired version is the latest one, both its master key and its
+versioned key are updated.
 
 The script does not remove any version even if the duplicate was due
 to an internal retry in the metadata layer, because either version

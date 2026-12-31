@@ -80,3 +80,72 @@ describe('repairDuplicateVersionsSuite::putObjectMetadata', () => {
         });
     });
 });
+
+describe('repairDuplicateVersionsSuite::repairObject', () => {
+    const SHARED_KEY = '75FB916EF57176F3C28532E120D5FB59BDCF8020';
+    let repairObject;
+    let server;
+    let metadata;
+    let written;
+
+    beforeAll(done => {
+        // serves both bucketd and sproxyd requests
+        server = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', chunk => chunks.push(chunk));
+            req.on('end', () => {
+                if (req.method === 'POST') {
+                    written.push({ path: req.url, md: JSON.parse(Buffer.concat(chunks)) });
+                }
+                const body = req.method === 'GET' ? JSON.stringify(metadata[req.url]) || 'data' : '';
+                res.writeHead(200, { 'content-length': body.length });
+                res.end(body);
+            });
+        });
+        server.listen(0, '127.0.0.1', () => {
+            const hostport = `127.0.0.1:${server.address().port}`;
+            process.env.OBJECT_REPAIR_BUCKETD_HOSTPORT = hostport;
+            process.env.OBJECT_REPAIR_SPROXYD_HOSTPORT = hostport;
+            jest.isolateModules(() => {
+                ({ repairObject } = require('../../repairDuplicateVersionsSuite'));
+            });
+            done();
+        });
+    });
+
+    afterAll(done => {
+        delete process.env.OBJECT_REPAIR_SPROXYD_HOSTPORT;
+        server.closeAllConnections();
+        server.close(done);
+    });
+
+    test.each([
+        ['a master key', 'obj', { versionId: 'v1 RG' }, 'obj?versionId=v1%20RG&isNull=false'],
+        ['a null master key', 'obj', { versionId: 'v1', isNull: true }, 'obj?versionId=v1&isNull=true'],
+        ['a non-versioned master key', 'obj', {}, 'obj'],
+        ['a versioned key', 'obj%00v1', { versionId: 'v1' }, 'obj?versionId=v1&isNull=false'],
+        [
+            'a versioned key of a null version',
+            'obj%00v1',
+            { versionId: 'v1', isNull: true },
+            'obj?versionId=v1&isNull=false',
+        ],
+        ['a null key', 'obj%00', { versionId: 'v1', isNull: true }, 'obj?versionId=null'],
+    ])('writes the repaired metadata of %s', (_, objectPath, md, writtenPath, done) => {
+        const location = [{ key: SHARED_KEY }];
+        written = [];
+        metadata = {
+            [`/default/bucket/mybucket/${objectPath}`]: { ...md, location },
+            '/default/bucket/mybucket/other': { versionId: 'v2', location },
+        };
+        const objInfo = { objectUrl: `s3://mybucket/${objectPath}`, objectUrl2: 's3://mybucket/other' };
+        repairObject(objInfo, err => {
+            expect(err).toBeFalsy();
+            expect(written).toHaveLength(1);
+            expect(written[0].path).toBe(`/default/bucket/mybucket/${writtenPath}`);
+            expect(written[0].md).toMatchObject(md);
+            expect(written[0].md.location[0].key).not.toBe(SHARED_KEY);
+            done();
+        });
+    });
+});

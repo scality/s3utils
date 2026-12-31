@@ -156,6 +156,32 @@ function putObjectMetadata(objectUrl, objMD, cb) {
     });
 }
 
+/**
+ * Get the URL to write the metadata of an object version to
+ *
+ * Metadata is written by version ID, for bucketd to update both the
+ * master key and the versioned key if they hold the same version.
+ *
+ * @param {string} objectUrl - URL the metadata was read from, as
+ * "s3://bucket/object[%00versionId]"
+ * @param {object} md - metadata of the object version
+ * @return {string} - URL for putObjectMetadata()
+ */
+function getVersionURL(objectUrl, md) {
+    const [masterUrl, versionId] = objectUrl.split('%00');
+    if (versionId === undefined) {
+        // master key: null versions have no versioned key
+        return md.versionId
+            ? `${masterUrl}?versionId=${encodeURIComponent(md.versionId)}&isNull=${Boolean(md.isNull)}`
+            : masterUrl;
+    }
+    if (versionId === '') {
+        return `${masterUrl}?versionId=null`;
+    }
+    // even if it is a null version, it is not moved to the null key
+    return `${masterUrl}?versionId=${versionId}&isNull=false`;
+}
+
 function genSproxydKey(fromKey) {
     // See sproxydclient:lib/keygen.js for details on how sproxyd keys
     // are generated.
@@ -344,7 +370,7 @@ function repairObject(objInfo, cb) {
                 lastRepairedAt: new Date().toISOString(),
                 reason: 'duplicate-sproxyd-keys',
             };
-            return putObjectMetadata(objInfo.objectUrl, objMD, err => {
+            return putObjectMetadata(getVersionURL(objInfo.objectUrl, objMD), objMD, err => {
                 if (err) {
                     log.error('error putting object metadata', {
                         objectUrl: objInfo.objectUrl,
