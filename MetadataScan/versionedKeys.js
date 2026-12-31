@@ -15,6 +15,21 @@ function parseKey(key) {
     return { objectKey: key.slice(0, vidSepPos), versionId: key.slice(vidSepPos + 1) || 'null' };
 }
 
+/**
+ * Join an object key and version ID, see parseKey()
+ *
+ * @param {string} objectKey - object key
+ * @param {string} [versionId] - version ID, "null" for a null key
+ * @return {string} - master or versioned key
+ */
+function formatKey(objectKey, versionId) {
+    if (versionId === undefined) {
+        return objectKey;
+    }
+    return `${objectKey}\0${versionId === 'null' ? '' : versionId}`;
+}
+
 module.exports = {
     parseKey,
+    formatKey,
 };

@@ -10,6 +10,8 @@ describe('metadataScan', () => {
         expect(getObjectURL('foobucket')).toEqual('s3://foobucket');
         expect(getObjectURL('foobucket', 'fooobject'))
             .toEqual('s3://foobucket/fooobject');
+        expect(getObjectURL('foobucket', 'foo?', 'v1  RG'))
+            .toEqual('s3://foobucket/foo%3F?versionId=v1%20%20RG');
     });
 
     test('getBucketdURL', () => {

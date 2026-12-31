@@ -189,6 +189,15 @@ describe('metadataScan', () => {
             await expect(promise).rejects.toThrow(UsageError);
             await expect(promise).rejects.toThrow('FROM_URL bucket bucket3 is not in BUCKETS');
         });
+
+        it.each([
+            ['a version ID', 's3://bucket1/key?versionId=v1'],
+            ['a raw versioned key', 's3://bucket1/key%00v1'],
+        ])('should reject with a UsageError when --from-url has %s', async (_, fromUrl) => {
+            const promise = runScan(['--buckets', 'bucket1', '--from-url', fromUrl]);
+            await expect(promise).rejects.toThrow(UsageError);
+            await expect(promise).rejects.toThrow('FROM_URL must be the URL of an object, without version ID');
+        });
     });
 
     describe('abort signal', () => {
@@ -579,7 +588,7 @@ describe('metadataScan', () => {
             expect(stubLogs.map(entry => entry.data)).toEqual([
                 { objectUrl: `s3://${bucket}/stub`, versionId: '99999999999999999999RG001  ' },
                 {
-                    objectUrl: `s3://${bucket}/stub%0099999999999999999999RG001%20%20`,
+                    objectUrl: `s3://${bucket}/stub?versionId=99999999999999999999RG001%20%20`,
                     versionId: '99999999999999999999RG001  ',
                 },
             ]);
@@ -685,9 +694,9 @@ describe('metadataScan', () => {
                 [
                     `s3://${bucket}/trailing-newline`,
                     `s3://${bucket}/versioned`,
-                    `s3://${bucket}/versioned%00v1`,
+                    `s3://${bucket}/versioned?versionId=v1`,
                     `s3://${bucket}/big-mpu`,
-                    `s3://${bucket}/big-mpu%00v1`,
+                    `s3://${bucket}/big-mpu?versionId=v1`,
                 ].sort(),
             );
             // objects with trailing whitespace had their sproxyd keys checked
@@ -759,7 +768,7 @@ describe('metadataScan', () => {
                 {
                     objectUrl: `s3://${bucket}/versioned`,
                     firstVersionId: 'v2',
-                    versionedKeyUrl: `s3://${bucket}/versioned%00v2`,
+                    versionedKeyUrl: `s3://${bucket}/versioned?versionId=v2`,
                 },
             ]);
         });
@@ -795,7 +804,7 @@ describe('metadataScan', () => {
                 {
                     objectUrl: `s3://${bucket}/no-location`,
                     firstVersionId: 'v1',
-                    versionedKeyUrl: `s3://${bucket}/no-location%00v1`,
+                    versionedKeyUrl: `s3://${bucket}/no-location?versionId=v1`,
                 },
             ]);
         });
@@ -936,7 +945,7 @@ describe('metadataScan', () => {
             expect(getScannedBuckets(logs)).toEqual([bucket2, bucket3]);
         });
 
-        it('should resume after all versions of the --from-url object, or from the object of a version', async () => {
+        it('should resume after all versions of the --from-url object', async () => {
             const [key1, key2, key3] = newSproxydKeys(3);
             const bucket = await setupBucket(
                 {
@@ -952,10 +961,6 @@ describe('metadataScan', () => {
             const resumedScan = await runScan(['--buckets', bucket, '--from-url', `s3://${bucket}/object1`]);
             expect(resumedScan.exitCode).toBe(0);
             expect(resumedScan.status.objectsScanned).toBe(1);
-
-            const restartedScan = await runScan(['--buckets', bucket, '--from-url', `s3://${bucket}/object1%00v2`]);
-            expect(restartedScan.exitCode).toBe(0);
-            expect(restartedScan.status.objectsScanned).toBe(3);
         });
 
         it('should resume from a --from-url key with URL-encoded characters', async () => {

@@ -710,7 +710,7 @@ object in case multiple sproxyd keys are missing.
 Logged fields:
 
 * **objectUrl**: URL of the affected object version:
-    `s3://bucket/object[%00UrlEncodedVersionId]`
+    `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 * **sproxydKey**: sproxyd key that is missing
 
@@ -728,7 +728,7 @@ same object in case multiple sproxyd keys are unreadable.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **sproxydKey**: sproxyd key that is unreadable
 
@@ -758,7 +758,7 @@ counted in **errors**.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **sproxydKey**: sproxyd key that could not be checked
 
@@ -778,7 +778,7 @@ stdin that do not exist.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **error**: error, as `{ "message": "..." }`
 
@@ -799,7 +799,7 @@ key is scanned on its own.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **metadataSize**: size in bytes of the metadata blob
 
@@ -835,7 +835,7 @@ otherwise skipped as already processed with the master key.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 ```
 duplicate sproxyd key found
@@ -852,11 +852,11 @@ Logged fields:
 
 * **objectUrl**: URL of the first affected object version with an
     sproxyd key shared with the second affected object:
-    `s3://bucket/object[%00UrlEncodedVersionId]`
+    `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 * **objectUrl2**: URL of the second affected object version with an
     sproxyd key shared with the first affected object:
-    `s3://bucket/object[%00UrlEncodedVersionId]`
+    `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 * **sproxydKey**: sproxyd key that is duplicated between the two
     object versions
@@ -922,7 +922,7 @@ Other versions of the same object are scanned normally.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **versionId**: the infinite version ID found in the metadata
 
@@ -938,7 +938,7 @@ checked.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 ```
 object with invalid content-length found
@@ -951,7 +951,7 @@ handled as a missing content-length.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **contentLength**: value of the "content-length" attribute
 
@@ -966,7 +966,7 @@ empty array. It is counted in **haveBrokenMetadata**.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **locations**: value of the location attribute, if any
 
@@ -987,7 +987,7 @@ Logged fields:
 - **firstVersionId**: first version ID found in the metadata
 
 - **versionedKeyUrl**: URL of the versioned key matching the first
-  version ID: `s3://bucket/object%00UrlEncodedVersionId`
+  version ID: `s3://bucket/object?versionId=UrlEncodedVersionId`
 
 # Compare follower's databases against leader view
 

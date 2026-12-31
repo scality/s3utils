@@ -1,6 +1,7 @@
 const randomize = require('randomatic');
 const range = require('lodash/range');
 const { setupProcessor } = require('../../utils/setupProcessor');
+const { parseKey } = require('../../../MetadataScan/versionedKeys');
 
 describe('SproxydKeysSubscribers', () => {
     describe('DuplicateSproxydKeyFoundHandler', () => {
@@ -21,7 +22,10 @@ describe('SproxydKeysSubscribers', () => {
                 const [newerVersion, olderVersion] = [params.objectKey, params.existingObjectKey].sort();
 
                 const [olderVersionURL, newerVersionURL] = [olderVersion, newerVersion]
-                    .map(obj => duplicateHandler._getObjectURL(params.bucket, obj));
+                    .map(obj => {
+                        const { objectKey, versionId } = parseKey(obj);
+                        return duplicateHandler._getObjectURL(params.bucket, objectKey, versionId);
+                    });
 
                 duplicateHandler.handle(params);
                 if (idx === 0) {

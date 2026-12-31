@@ -96,15 +96,15 @@ describe('BucketReader', () => {
             setListing('gt=a', ['b', 'b\0']);
             await expect(listEntries('bucket', { vFormat: 'v0', gt: 'a' })).resolves.toEqual({
                 entries: [
-                    { key: 'b', objectKey: 'b', versionId: undefined, value: '{}' },
-                    { key: 'b\0', objectKey: 'b', versionId: 'null', value: '{}' },
+                    { objectKey: 'b', versionId: undefined, value: '{}' },
+                    { objectKey: 'b', versionId: 'null', value: '{}' },
                 ],
                 isTruncated: true,
                 lastKey: 'b\0',
             });
             setListing('gt=b%00', ['b\0v1']);
             await expect(listEntries('bucket', { vFormat: 'v0', gt: 'b\0' })).resolves.toEqual({
-                entries: [{ key: 'b\0v1', objectKey: 'b', versionId: 'v1', value: '{}' }],
+                entries: [{ objectKey: 'b', versionId: 'v1', value: '{}' }],
                 isTruncated: false,
                 lastKey: 'b\0v1',
             });
@@ -126,7 +126,7 @@ describe('BucketReader', () => {
         ])('should list master keys of v1 buckets without their prefix, with range %j', async (range, dbRange) => {
             setListing(dbRange, ['\x7fMb']);
             await expect(listEntries('bucket', { vFormat: 'v1', ...range })).resolves.toEqual({
-                entries: [{ key: 'b', objectKey: 'b', versionId: undefined, value: '{}' }],
+                entries: [{ objectKey: 'b', versionId: undefined, value: '{}' }],
                 isTruncated: false,
                 lastKey: 'b',
             });

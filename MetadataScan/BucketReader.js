@@ -159,7 +159,7 @@ class BucketReader {
      * "gte", "lt" and "lte", defaults to the whole bucket
      * @param {function} cb - callback(err, { entries, isTruncated, lastKey }):
      * err is a BucketDeletedError if the bucket does not exist; entries
-     * are { key, objectKey, versionId, value } objects, see parseKey();
+     * are { objectKey, versionId, value } objects, see parseKey();
      * isTruncated is true if there may be more entries, after lastKey
      * @return {undefined}
      */
@@ -185,7 +185,7 @@ class BucketReader {
                     return done(null, {
                         entries: listed
                             .filter(({ key }) => !key.startsWith(DbPrefixes.Replay))
-                            .map(({ key, value }) => ({ key, ...parseKey(key), value })),
+                            .map(({ key, value }) => ({ ...parseKey(key), value })),
                         // "Basic" listings do not tell if they are truncated
                         isTruncated: listed.length > 0 && listed.length >= maxKeys,
                         lastKey: listed.length > 0 ? listed[listed.length - 1].key : undefined,

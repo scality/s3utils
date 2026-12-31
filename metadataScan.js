@@ -11,7 +11,7 @@ const { Logger } = require('werelogs');
 
 const getObjectURL = require('./MetadataScan/getObjectURL');
 const { BucketReader, BucketDeletedError } = require('./MetadataScan/BucketReader');
-const { parseKey } = require('./MetadataScan/versionedKeys');
+const { parseKey, formatKey } = require('./MetadataScan/versionedKeys');
 const FindDuplicateSproxydKeys = require('./MetadataScan/FindDuplicateSproxydKeys');
 const validateLocations = require('./MetadataScan/validateLocations');
 const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = require('./MetadataScan/parseMetadata');
@@ -306,6 +306,10 @@ function setupFromUrl(ctx, fromUrl) {
     }
     ctx.remainingBuckets = ctx.remainingBuckets.slice(bucketIndex);
     const encodedKey = trimmed.slice(bucket.length + 1);
+    // older versions logged version IDs after a "%00" separator
+    if (encodedKey.includes('?') || encodedKey.includes('%00')) {
+        throw new UsageError('FROM_URL must be the URL of an object, without version ID');
+    }
     ctx.status.KeyMarker = decodeURIComponent(encodedKey);
 }
 
@@ -494,19 +498,19 @@ function keepFirstVersionId(value, md) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {string} key - master key
+ * @param {object} entry - object version, as { objectKey, versionId }
  * @param {string} value - metadata blob
  * @param {object} md - parsed metadata, updated with the first
  * version ID if there are several
  * @return {undefined}
  */
-function reportDupVersionIds(ctx, bucket, key, value, md) {
+function reportDupVersionIds(ctx, bucket, entry, value, md) {
     const versionIds = keepFirstVersionId(value, md);
     if (versionIds.length > 1) {
         ctx.log.error('object master metadata with duplicate "versionId" field found', {
-            objectUrl: getObjectURL(bucket, key),
+            objectUrl: getObjectURL(bucket, entry.objectKey, entry.versionId),
             firstVersionId: versionIds[0],
-            versionedKeyUrl: getObjectURL(bucket, `${key}\0${versionIds[0]}`),
+            versionedKeyUrl: getObjectURL(bucket, entry.objectKey, versionIds[0]),
         });
         ctx.status.objectsWithDupVersionIds += 1;
     }
@@ -523,7 +527,7 @@ function reportDupVersionIds(ctx, bucket, key, value, md) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {string} key - object key, may be a versioned key
+ * @param {object} entry - object version, as { objectKey, versionId }
  * @param {string} value - metadata blob, a valid JSON object
  * @param {object} md - parsed metadata, as returned by parseMetadata(),
  * updated with the first version ID of a master key if there are several
@@ -532,8 +536,8 @@ function reportDupVersionIds(ctx, bucket, key, value, md) {
  * master key, the version ID cannot then be known: its versioned key,
  * if any, is scanned on its own
  */
-function checkMetadata(ctx, bucket, key, value, md) {
-    const objectUrl = getObjectURL(bucket, key);
+function checkMetadata(ctx, bucket, entry, value, md) {
+    const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
     reportTrailingWhitespace(ctx, objectUrl, value);
     if (value === '{}') {
         ctx.log.error('object with empty metadata found', {
@@ -552,8 +556,8 @@ function checkMetadata(ctx, bucket, key, value, md) {
         ctx.status.objectsWithInfiniteVersionIdStub += 1;
         return false;
     }
-    if (!key.includes('\0')) {
-        reportDupVersionIds(ctx, bucket, key, value, md);
+    if (entry.versionId === undefined) {
+        reportDupVersionIds(ctx, bucket, entry, value, md);
     }
     return true;
 }
@@ -567,16 +571,16 @@ function checkMetadata(ctx, bucket, key, value, md) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {string} key - object key, may be a versioned key
+ * @param {object} entry - object version, as { objectKey, versionId }
  * @param {function} cb - callback(err, md): err is only an
  * AbortedError; md is the parsed metadata, unset if it could not be
  * fetched, is invalid or is not to be checked further, see
  * checkMetadata()
  * @return {undefined}
  */
-function fetchAndCheckMetadata(ctx, bucket, key, cb) {
-    const objectUrl = getObjectURL(bucket, key);
-    ctx.bucketReader.getObjectMetadata(bucket, parseKey(key), (err, value) => {
+function fetchAndCheckMetadata(ctx, bucket, entry, cb) {
+    const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
+    ctx.bucketReader.getObjectMetadata(bucket, entry, (err, value) => {
         if (err instanceof AbortedError) {
             return cb(err);
         }
@@ -595,7 +599,7 @@ function fetchAndCheckMetadata(ctx, bucket, key, cb) {
             return cb();
         }
         const { md } = parseResult;
-        if (!checkMetadata(ctx, bucket, key, value, md)) {
+        if (!checkMetadata(ctx, bucket, entry, value, md)) {
             return cb();
         }
         return cb(null, md);
@@ -774,19 +778,19 @@ function mayHaveTrimmedLocation(md) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {string} itemKey - object key, may be a versioned key
+ * @param {object} entry - object version, as { objectKey, versionId }
  * @param {function} cb - callback(err, locations): err is only an
  * AbortedError; locations is the locations array of the object, unset
  * if its metadata could not be fetched or is invalid, or if its
  * locations are not to be checked, see getDataCheck()
  * @return {undefined}
  */
-function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
-    fetchAndCheckMetadata(ctx, bucket, itemKey, (err, md) => {
+function fetchAndCheckObject(ctx, bucket, entry, cb) {
+    fetchAndCheckMetadata(ctx, bucket, entry, (err, md) => {
         if (err || !md) {
             return cb(err);
         }
-        const objectUrl = getObjectURL(bucket, itemKey);
+        const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
         if (getDataCheck(ctx, objectUrl, md) !== 'locations') {
             return cb();
         }
@@ -804,17 +808,12 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
  * Get the range of keys to list to resume a scan
  *
  * @param {string} keyMarker - key of the last object scanned with all
- * its versions, or versioned key of an object to scan again from its
- * master key. Empty to scan the whole bucket.
+ * its versions, empty to scan the whole bucket
  * @return {object} - range, see ObjectLister
  */
 function getResumeRange(keyMarker) {
     if (!keyMarker) {
         return {};
-    }
-    const { objectKey, versionId } = parseKey(keyMarker);
-    if (versionId !== undefined) {
-        return { gte: objectKey };
     }
     // first possible key after the versioned keys of the object
     return { gte: `${keyMarker}\x01` };
@@ -834,16 +833,16 @@ function getResumeRange(keyMarker) {
  * @return {object|null} - parsed metadata, or null if the entry is not
  * to be checked further
  */
-function parseListedEntry(ctx, bucket, { key, value }) {
-    const objectUrl = getObjectURL(bucket, key);
-    const parseResult = parseMetadata(value);
+function parseListedEntry(ctx, bucket, entry) {
+    const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
+    const parseResult = parseMetadata(entry.value);
     if (parseResult.error) {
-        reportMetadataParseError(ctx, objectUrl, value, parseResult);
+        reportMetadataParseError(ctx, objectUrl, entry.value, parseResult);
         ctx.findDuplicateSproxydKeys.skipVersion();
         return null;
     }
     const { md } = parseResult;
-    if (!mayHaveTrimmedLocation(md) && !checkMetadata(ctx, bucket, key, value, md)) {
+    if (!mayHaveTrimmedLocation(md) && !checkMetadata(ctx, bucket, entry, entry.value, md)) {
         ctx.findDuplicateSproxydKeys.skipVersion();
         return null;
     }
@@ -864,9 +863,9 @@ function parseListedEntry(ctx, bucket, { key, value }) {
  * listing digests, if any
  * @return {undefined}
  */
-function checkListedVersion(ctx, bucket, { key, value }, md, digestKey, cb) {
+function checkListedVersion(ctx, bucket, entry, md, digestKey, cb) {
     if (mayHaveTrimmedLocation(md)) {
-        return fetchAndCheckObject(ctx, bucket, key, (err, location) => {
+        return fetchAndCheckObject(ctx, bucket, entry, (err, location) => {
             if (err) {
                 return cb(err);
             }
@@ -884,7 +883,7 @@ function checkListedVersion(ctx, bucket, { key, value }, md, digestKey, cb) {
         });
     }
 
-    const objectUrl = getObjectURL(bucket, key);
+    const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
     switch (getDataCheck(ctx, objectUrl, md)) {
     case 'skip':
         ctx.findDuplicateSproxydKeys.skipVersion();
@@ -892,7 +891,7 @@ function checkListedVersion(ctx, bucket, { key, value }, md, digestKey, cb) {
     case 'empty':
         ctx.findDuplicateSproxydKeys.skipVersion();
         // empty objects should be included in the digest
-        return cb(null, { key: digestKey, value });
+        return cb(null, { key: digestKey, value: entry.value });
     default:
         // "locations": checked below
         break;
@@ -902,7 +901,7 @@ function checkListedVersion(ctx, bucket, { key, value }, md, digestKey, cb) {
         if (err) {
             return cb(err);
         }
-        return cb(null, { key: digestKey, value });
+        return cb(null, { key: digestKey, value: entry.value });
     });
 }
 
@@ -917,22 +916,21 @@ function checkListedVersion(ctx, bucket, { key, value }, md, digestKey, cb) {
  * @return {undefined}
  */
 function processMasterKey(ctx, bucket, object, cb) {
-    const { key, value } = object.master;
-    const md = parseListedEntry(ctx, bucket, object.master);
+    const { objectKey, master } = object;
+    const md = parseListedEntry(ctx, bucket, master);
     if (!md) {
         return cb();
     }
     if (mayHaveTrimmedLocation(md)) {
         // duplicate "versionId" fields are reported from the fetched
         // metadata
-        keepFirstVersionId(value, md);
+        keepFirstVersionId(master.value, md);
     }
     // set before any asynchronous call, as versioned keys are compared
     // with it
     // eslint-disable-next-line no-param-reassign
     object.masterInfo = { versionId: md.versionId };
-    const digestKey = md.versionId ? `${key}\0${md.versionId}` : key;
-    return checkListedVersion(ctx, bucket, object.master, md, digestKey, cb);
+    return checkListedVersion(ctx, bucket, master, md, formatKey(objectKey, md.versionId || undefined), cb);
 }
 
 /**
@@ -948,7 +946,6 @@ function processMasterKey(ctx, bucket, object, cb) {
  * @return {undefined}
  */
 function processVersionedKey(ctx, bucket, object, entry, cb) {
-    const { key } = entry;
     const md = parseListedEntry(ctx, bucket, entry);
     if (!md) {
         return cb();
@@ -959,11 +956,11 @@ function processVersionedKey(ctx, bucket, object, entry, cb) {
         // its stored metadata is still to be checked, if not done above
         // from the listing entry
         if (mayHaveTrimmedLocation(md)) {
-            return fetchAndCheckMetadata(ctx, bucket, key, err => cb(err));
+            return fetchAndCheckMetadata(ctx, bucket, entry, err => cb(err));
         }
         return cb();
     }
-    return checkListedVersion(ctx, bucket, entry, md, key, cb);
+    return checkListedVersion(ctx, bucket, entry, md, formatKey(entry.objectKey, entry.versionId), cb);
 }
 
 function listBucketIter(ctx, bucket, cb) {
@@ -1117,7 +1114,7 @@ function consumeStdin(ctx, cb) {
             if (nParallel === config.workers) {
                 itemStream.pause();
             }
-            return fetchAndCheckObject(ctx, item.bucket, item.key, err => {
+            return fetchAndCheckObject(ctx, item.bucket, parseKey(item.key), err => {
                 if (err) {
                     // only an AbortedError is passed here, the abort
                     // signal listener has already stopped the stream

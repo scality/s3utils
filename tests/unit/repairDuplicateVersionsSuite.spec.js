@@ -123,14 +123,14 @@ describe('repairDuplicateVersionsSuite::repairObject', () => {
         ['a master key', 'obj', { versionId: 'v1 RG' }, 'obj?versionId=v1%20RG&isNull=false'],
         ['a null master key', 'obj', { versionId: 'v1', isNull: true }, 'obj?versionId=v1&isNull=true'],
         ['a non-versioned master key', 'obj', {}, 'obj'],
-        ['a versioned key', 'obj%00v1', { versionId: 'v1' }, 'obj?versionId=v1&isNull=false'],
+        ['a versioned key', 'obj?versionId=v1', { versionId: 'v1' }, 'obj?versionId=v1&isNull=false'],
         [
             'a versioned key of a null version',
-            'obj%00v1',
+            'obj?versionId=v1',
             { versionId: 'v1', isNull: true },
             'obj?versionId=v1&isNull=false',
         ],
-        ['a null key', 'obj%00', { versionId: 'v1', isNull: true }, 'obj?versionId=null'],
+        ['a null key', 'obj?versionId=null', { versionId: 'v1', isNull: true }, 'obj?versionId=null'],
     ])('writes the repaired metadata of %s', (_, objectPath, md, writtenPath, done) => {
         const location = [{ key: SHARED_KEY }];
         written = [];
@@ -145,6 +145,23 @@ describe('repairDuplicateVersionsSuite::repairObject', () => {
             expect(written[0].path).toBe(`/default/bucket/mybucket/${writtenPath}`);
             expect(written[0].md).toMatchObject(md);
             expect(written[0].md.location[0].key).not.toBe(SHARED_KEY);
+            done();
+        });
+    });
+
+    test.each([
+        ['objectUrl', { objectUrl: 's3://mybucket/obj%00v1', objectUrl2: 's3://mybucket/other' }],
+        ['objectUrl2', { objectUrl: 's3://mybucket/other', objectUrl2: 's3://mybucket/obj%00v1' }],
+    ])('returns an error if %s is the URL of a raw versioned key', (_, objInfo, done) => {
+        const location = [{ key: SHARED_KEY }];
+        written = [];
+        metadata = {
+            '/default/bucket/mybucket/obj%00v1': { versionId: 'v1', location },
+            '/default/bucket/mybucket/other': { versionId: 'v2', location },
+        };
+        repairObject(objInfo, err => {
+            expect(err.message).toContain('malformed object URL s3://mybucket/obj%00v1');
+            expect(written).toEqual([]);
             done();
         });
     });
