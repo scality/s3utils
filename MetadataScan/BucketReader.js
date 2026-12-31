@@ -201,8 +201,9 @@ class BucketReader {
      * @param {string} bucket - bucket name
      * @param {object} version - object version, as { objectKey, versionId },
      * see parseKey()
-     * @param {function} cb - callback(err, value): value is the metadata
-     * blob as stored, not parsed, as it may not be valid JSON
+     * @param {function} cb - callback(err, value): err.statusCode is the
+     * returned status code if it is not 200; value is the metadata blob
+     * as stored, not parsed, as it may not be valid JSON
      * @return {undefined}
      */
     getObjectMetadata(bucket, { objectKey, versionId }, cb) {
@@ -218,7 +219,9 @@ class BucketReader {
                 return cb(err);
             }
             if (res.statusCode !== 200) {
-                return cb(new Error(`GET ${url} returned status ${res.statusCode}`));
+                const statusErr = new Error(`GET ${url} returned status ${res.statusCode}`);
+                statusErr.statusCode = res.statusCode;
+                return cb(statusErr);
             }
             return cb(null, res.body);
         });

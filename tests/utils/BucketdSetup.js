@@ -99,6 +99,17 @@ async function putObjectMD(bucket, key, md) {
 }
 
 /**
+ * Delete the metadata of an object in bucketd
+ *
+ * @param {string} bucket - bucket name
+ * @param {string} key - object key, see putObjectMD()
+ * @return {Promise<undefined>} - resolves when deleted
+ */
+async function deleteObjectMD(bucket, key) {
+    await checkedFetch('DELETE', objectURL(bucket, key));
+}
+
+/**
  * Write entries in bucketd under their raw database keys, which
  * include the prefixes of the v1 versioning key format, if any
  *
@@ -162,7 +173,7 @@ async function deleteBucket(bucket) {
         return;
     }
     for (const { key } of await listBucket(bucket)) {
-        await checkedFetch('DELETE', objectURL(bucket, key));
+        await deleteObjectMD(bucket, key);
     }
     await checkedFetch('DELETE', bucketURL(bucket));
 }
@@ -184,6 +195,7 @@ module.exports = {
     setNewBucketsVFormat,
     createBucket,
     putObjectMD,
+    deleteObjectMD,
     putRawEntries,
     createBucketWithObjects,
     deleteBucket,

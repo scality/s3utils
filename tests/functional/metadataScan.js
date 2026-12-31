@@ -13,6 +13,7 @@ const {
     uniqueBucketName,
     createBucketWithObjects,
     putObjectMD,
+    deleteObjectMD,
     putRawEntries,
     deleteBucket,
     getBucketRaftSession,
@@ -1059,8 +1060,7 @@ describe('metadataScan', () => {
             );
             // the keys are listed before sproxyd keys are checked: write
             // the missing master key in the meantime
-            fakeSproxyd.holdRequests(async () => {
-                const res = fakeSproxyd.heldResponses.pop();
+            fakeSproxyd.holdRequests(async (req, res) => {
                 await putObjectMD(bucket, 'fixed', objectMD([keys[0]], { versionId: 'v1' }));
                 res.writeHead(200).end();
             });
@@ -1323,6 +1323,70 @@ describe('metadataScan', () => {
                 sproxydKey: missingKey,
             });
         });
+
+        it.each([
+            [404, 101, 'objectsWithMissingKeys', 'sproxyd check reported missing key'],
+            [422, 106, 'objectsWithUnreadableKeys', 'sproxyd check reported unreadable key'],
+        ])(
+            'should only report keys failing with %i if still referenced',
+            async (httpCode, issueExitCode, counter, message) => {
+                const [oldKey, ...keys] = newSproxydKeys(7);
+                const newMD = objectMD([oldKey], { versionId: 'v0' });
+                const v1 = i => objectMD([keys[i]], { versionId: 'v1' });
+                const nullV1 = i => objectMD([keys[i]], { versionId: 'v1', isNull: true });
+                const bucket = await setupBucket(
+                    {
+                        'deleted': objectMD([keys[0]]),
+                        'malformed': objectMD([keys[1]]),
+                        'null-with-newer-version': nullV1(2),
+                        'overwritten': objectMD([keys[3]]),
+                        'unchanged': objectMD([keys[4]]),
+                        'with-newer-version': v1(5),
+                        'with-newer-version\0v1': v1(5),
+                    },
+                    { vFormat: 'v0' },
+                );
+                // updates of each object, done when its key is checked
+                const updates = [
+                    () => deleteObjectMD(bucket, 'deleted'),
+                    () => putObjectMD(bucket, 'malformed', '{"content-length":'),
+                    async () => {
+                        await putObjectMD(bucket, 'null-with-newer-version\0', nullV1(2));
+                        await putObjectMD(bucket, 'null-with-newer-version\0v0', newMD);
+                        await putObjectMD(bucket, 'null-with-newer-version', newMD);
+                    },
+                    () => putObjectMD(bucket, 'overwritten', objectMD([oldKey])),
+                    () => {},
+                    async () => {
+                        await putObjectMD(bucket, 'with-newer-version\0v0', newMD);
+                        await putObjectMD(bucket, 'with-newer-version', newMD);
+                    },
+                ];
+                fakeSproxyd.holdRequests(async (req, res) => {
+                    await updates[keys.indexOf(req.url.split('/').pop())]();
+                    res.writeHead(httpCode).end();
+                });
+
+                const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
+
+                expect(exitCode).toBe(issueExitCode);
+                expect(status).toMatchObject({ objectsScanned: 6, [counter]: 3, objectsErrors: 1 });
+                expect(
+                    findLogs(logs, message)
+                        .map(entry => entry.data.objectUrl)
+                        .sort(),
+                ).toEqual([
+                    `s3://${bucket}/null-with-newer-version`,
+                    `s3://${bucket}/unchanged`,
+                    `s3://${bucket}/with-newer-version`,
+                ]);
+                expect(
+                    findLogs(logs, 'error rechecking object with missing or unreadable sproxyd keys').map(
+                        entry => entry.data,
+                    ),
+                ).toMatchObject([{ objectUrl: `s3://${bucket}/malformed`, sproxydKeys: [keys[1]] }]);
+            },
+        );
 
         it('should check sproxyd keys of locations stored as bare strings', async () => {
             const [key1, missingKey, dupKey] = newSproxydKeys(3);

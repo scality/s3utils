@@ -333,6 +333,8 @@ It can help to identify objects affected by one of S3C-2731, S3C-3778
 With --check-missing-sproxyd-keys, it also verifies that all sproxyd
 keys referenced by objects exist on the RING, which can help to
 identify objects affected by the S3C-1959 bug.
+A key is only reported if the object still references it after the
+check, as the object may have been deleted or overwritten meanwhile.
 
 The script can also be used to generate block digests from the listing
 results as seen by the leader, for the purpose of finding
@@ -953,20 +955,84 @@ function normalizeLocations(locations) {
 }
 
 /**
+ * Get the locations of an object version or MPU part
+ *
+ * @param {string} bucket - bucket name
+ * @param {string} key - entry key
+ * @param {object} md - parsed metadata
+ * @return {*} - locations from metadata, an array if they are valid
+ */
+function getLocations(bucket, key, md) {
+    if (!isMpuPart(bucket, key)) {
+        return md.location;
+    }
+    // before md-model-version 3, "partLocations" is a single location
+    // object. It is never trimmed from listings, unlike "location".
+    const { partLocations } = md;
+    const isSingleLocation = partLocations && typeof partLocations === 'object' && !Array.isArray(partLocations);
+    return isSingleLocation ? [partLocations] : partLocations;
+}
+
+/**
+ * Get the sproxyd keys currently referenced by an object version or MPU
+ * part, which may have been updated or deleted since it was read
+ *
+ * The version of a master key is also looked for under its versioned
+ * key and the null key, as it is only stored there once a more recent
+ * version is written.
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} entry - object version, as { objectKey, versionId }
+ * @param {object} md - parsed metadata of the entry, as first read
+ * @param {function} cb - callback(err, sproxydKeys): sproxydKeys is a
+ * Set, empty if the entry no longer exists
+ * @return {undefined}
+ */
+function fetchCurrentSproxydKeys(ctx, bucket, entry, md, cb) {
+    const { objectKey, versionId } = entry;
+    const versionIds = [versionId];
+    if (versionId === undefined && md.versionId) {
+        versionIds.push(md.versionId);
+        if (md.isNull) {
+            versionIds.push('null');
+        }
+    }
+    async.concatSeries(
+        versionIds,
+        (idToFetch, done) =>
+            ctx.bucketReader.getObjectMetadata(bucket, { objectKey, versionId: idToFetch }, (err, value) => {
+                if (err) {
+                    return err.statusCode === 404 ? done(null, []) : done(err);
+                }
+                const { md: currentMd, error } = parseMetadata(value);
+                if (error) {
+                    return done(error);
+                }
+                const locations = getLocations(bucket, objectKey, currentMd);
+                return done(null, Array.isArray(locations) ? normalizeLocations(locations) : []);
+            }),
+        (err, locations) => (err ? cb(err) : cb(null, new Set(locations.map(loc => loc.key)))),
+    );
+}
+
+/**
  * Check the locations of an object version or MPU part, and the
  * existence of its sproxyd keys if enabled
  *
  * @param {object} ctx - scan context
- * @param {string} objectUrl - URL of the object version
- * @param {Array} mdLocations - locations array from metadata
- * @param {object} counters - names of the scan status counters to
- * update, see OBJECT_COUNTERS. Without a "dupKeys" counter, keys are
- * not checked for duplicates.
+ * @param {string} bucket - bucket name
+ * @param {object} entry - object version, as { objectKey, versionId }
+ * @param {object} md - parsed metadata, with its locations
  * @param {function} cb - callback(err): err is only an AbortedError
  * @return {undefined}
  */
-function checkSproxydKeys(ctx, objectUrl, mdLocations, counters, cb) {
+function checkSproxydKeys(ctx, bucket, entry, md, cb) {
     const { config, log, status } = ctx;
+    const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
+    const mdLocations = getLocations(bucket, entry.objectKey, md);
+    // without a "dupKeys" counter, keys are not checked for duplicates
+    const counters = getEntryCounters(bucket, entry.objectKey);
     if (!validateLocations(objectUrl, mdLocations)) {
         status[counters.scanned] += 1;
         status[counters.brokenMetadata] += 1;
@@ -1024,6 +1090,8 @@ function checkSproxydKeys(ctx, objectUrl, mdLocations, counters, cb) {
     let keyUnreadable = false;
     let locationUnresolved = false;
     let dupKey = false;
+    // keys reported as missing or unreadable by sproxyd
+    const unavailableKeys = [];
 
     const onComplete = err => {
         if (err) {
@@ -1115,18 +1183,20 @@ function checkSproxydKeys(ctx, objectUrl, mdLocations, counters, cb) {
                     });
                     keyError = true;
                 } else if (res.statusCode === 404) {
-                    log.error('sproxyd check reported missing key', keyInfo);
-                    keyMissing = true;
+                    unavailableKeys.push({ message: 'sproxyd check reported missing key', keyInfo, isMissing: true });
                 } else if (res.statusCode === 422) {
                     // the RING cannot process the existing key,
                     // e.g. SCAL_RING_ECORRUPT: too few ARC parts left
                     // to rebuild the data (possible ARC orphan)
-                    log.error('sproxyd check reported unreadable key', {
-                        ...keyInfo,
-                        httpCode: res.statusCode,
-                        ringStatus: res.headers['x-scal-ring-status'],
+                    unavailableKeys.push({
+                        message: 'sproxyd check reported unreadable key',
+                        keyInfo: {
+                            ...keyInfo,
+                            httpCode: res.statusCode,
+                            ringStatus: res.headers['x-scal-ring-status'],
+                        },
+                        isMissing: false,
                     });
-                    keyUnreadable = true;
                 } else if (res.statusCode !== 200) {
                     log.error('sproxyd check returned HTTP error', {
                         ...keyInfo,
@@ -1140,7 +1210,35 @@ function checkSproxydKeys(ctx, objectUrl, mdLocations, counters, cb) {
                 return locDone();
             });
         },
-        onComplete,
+        err => {
+            if (err || unavailableKeys.length === 0) {
+                return onComplete(err);
+            }
+            // the data may have been deleted with its object since the
+            // metadata was read
+            return fetchCurrentSproxydKeys(ctx, bucket, entry, md, (fetchErr, currentKeys) => {
+                if (fetchErr instanceof AbortedError) {
+                    return onComplete(fetchErr);
+                }
+                if (fetchErr) {
+                    log.error('error rechecking object with missing or unreadable sproxyd keys', {
+                        objectUrl,
+                        sproxydKeys: unavailableKeys.map(({ keyInfo }) => keyInfo.sproxydKey),
+                        error: { message: fetchErr.message },
+                    });
+                    keyError = true;
+                    return onComplete();
+                }
+                for (const { message, keyInfo, isMissing } of unavailableKeys) {
+                    if (currentKeys.has(keyInfo.sproxydKey)) {
+                        log.error(message, keyInfo);
+                        keyMissing = keyMissing || isMissing;
+                        keyUnreadable = keyUnreadable || !isMissing;
+                    }
+                }
+                return onComplete();
+            });
+        },
     );
 }
 
@@ -1243,11 +1341,7 @@ function checkInternalEntry(ctx, bucket, entry, value, md, cb) {
     if (checkContentLength(ctx, objectUrl, md, counters) !== 'locations') {
         return process.nextTick(cb);
     }
-    // before md-model-version 3, "partLocations" is a single location
-    // object. It is never trimmed from listings, unlike "location".
-    const { partLocations } = md;
-    const isSingleLocation = partLocations && typeof partLocations === 'object' && !Array.isArray(partLocations);
-    return checkSproxydKeys(ctx, objectUrl, isSingleLocation ? [partLocations] : partLocations, counters, cb);
+    return checkSproxydKeys(ctx, bucket, entry, md, cb);
 }
 
 /**
@@ -1280,12 +1374,11 @@ function fetchAndCheckObject(ctx, bucket, entry, cb) {
         if (getDataCheck(ctx, objectUrl, md) !== 'locations') {
             return cb();
         }
-        const locations = md.location;
-        return checkSproxydKeys(ctx, objectUrl, locations, OBJECT_COUNTERS, checkErr => {
+        return checkSproxydKeys(ctx, bucket, entry, md, checkErr => {
             if (checkErr) {
                 return cb(checkErr);
             }
-            return cb(null, locations);
+            return cb(null, md.location);
         });
     });
 }
@@ -1440,7 +1533,7 @@ function checkListedVersion(ctx, bucket, entry, md, digestKey, cb) {
         break;
     }
 
-    return checkSproxydKeys(ctx, objectUrl, md.location, OBJECT_COUNTERS, err => {
+    return checkSproxydKeys(ctx, bucket, entry, md, err => {
         if (err) {
             return cb(err);
         }

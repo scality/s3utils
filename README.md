@@ -461,7 +461,9 @@ It can help to identify objects affected by one of S3C-2731, S3C-3778
 With `--check-missing-sproxyd-keys` (or `CHECK_MISSING_SPROXYD_KEYS=1`),
 it also verifies that all sproxyd keys referenced by objects exist on
 the RING, which can help to identify objects affected by the S3C-1959
-bug.
+bug. A key is only reported if the object still references it after
+the check, as the object may have been deleted or overwritten
+meanwhile.
 
 The script can also be used to generate block digests from the listing
 results as seen by the leader, for the purpose of finding

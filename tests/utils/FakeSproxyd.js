@@ -35,7 +35,7 @@ class FakeSproxyd {
         this.requests.push(`${req.method} ${req.url}`);
         if (this.onHeldRequest && req.method === 'HEAD') {
             this.heldResponses.push(res);
-            return this.onHeldRequest(req);
+            return this.onHeldRequest(req, res);
         }
         if (req.method === 'GET' && req.url === '/.conf') {
             res.writeHead(this.confStatus, { 'Content-Type': 'application/json' });
@@ -77,7 +77,7 @@ class FakeSproxyd {
      * is called, to keep them in flight
      *
      * @param {function} [onHeldRequest] - called with each held
-     * request
+     * request and its response, which it may send
      * @return {undefined}
      */
     holdRequests(onHeldRequest = () => {}) {
