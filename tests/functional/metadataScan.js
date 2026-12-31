@@ -492,6 +492,27 @@ describe('metadataScan', () => {
             });
         });
 
+        it('should warn about buckets not in the v0 versioning key format', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            const v0Bucket = await setupBucket({ obj: objectMD([key1]) }, { vFormat: 'v0' });
+            const v1Bucket = await setupBucket({ obj: objectMD([key2]) }, { vFormat: 'v1' });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', `${v0Bucket},${v1Bucket}`]);
+
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({
+                objectsScanned: 2,
+                objectsErrors: 0,
+            });
+            expect(logs.filter(entry => entry.level === 'warn')).toEqual([
+                {
+                    level: 'warn',
+                    message: 'bucket not in v0 versioning key format: noncurrent versions are not scanned',
+                    data: { bucket: v1Bucket, vFormat: 'v1' },
+                },
+            ]);
+        });
+
         it('should detect sproxyd keys shared by multiple objects', async () => {
             const [sharedKey, otherKey] = newSproxydKeys(2);
             const bucket = await setupBucket({
@@ -832,21 +853,24 @@ describe('metadataScan', () => {
             });
         });
 
-        it('should give the same results when listing one key at a time', async () => {
+        // with a limit of 1, each master key is listed alone; with a
+        // limit of 2, master keys ending a listing page are listed
+        // again in the next page, and must only be processed once
+        it.each([1, 2])('should give the same results when listing %i key(s) at a time', async listingLimit => {
             const [key1, key2, key3, key4] = newSproxydKeys(4);
             const bucket = await setupBucket({
                 'object1': objectMD([key1]),
                 'object2': objectMD([key2]),
                 // duplicate key of object1, found in a later listing page
                 'object3': objectMD([key3, key1]),
-                // the versioned key matching the master key is listed
-                // in the next page, and must still be skipped
+                // the versioned key matching the master key may be
+                // listed in the next page, and must still be skipped
                 'versioned': objectMD([key4], { versionId: 'v1' }),
                 'versioned\0v1': objectMD([key4], { versionId: 'v1' }),
             });
 
             const defaultScan = await runScan(['--buckets', bucket]);
-            const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', '1']);
+            const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', `${listingLimit}`]);
 
             expect(pagedScan.exitCode).toBe(102);
             expect(pagedScan.status).toMatchObject({
@@ -910,6 +934,28 @@ describe('metadataScan', () => {
             // "c" in bucket2, then all 3 objects of bucket3
             expect(status.objectsScanned).toBe(4);
             expect(getScannedBuckets(logs)).toEqual([bucket2, bucket3]);
+        });
+
+        it('should resume after all versions of the --from-url object, or from the object of a version', async () => {
+            const [key1, key2, key3] = newSproxydKeys(3);
+            const bucket = await setupBucket(
+                {
+                    'object1': objectMD([key1], { versionId: 'v1' }),
+                    'object1\0v1': objectMD([key1], { versionId: 'v1' }),
+                    'object1\0v2': objectMD([key2], { versionId: 'v2' }),
+                    'object2': objectMD([key3], { versionId: 'v3' }),
+                    'object2\0v3': objectMD([key3], { versionId: 'v3' }),
+                },
+                { vFormat: 'v0' },
+            );
+
+            const resumedScan = await runScan(['--buckets', bucket, '--from-url', `s3://${bucket}/object1`]);
+            expect(resumedScan.exitCode).toBe(0);
+            expect(resumedScan.status.objectsScanned).toBe(1);
+
+            const restartedScan = await runScan(['--buckets', bucket, '--from-url', `s3://${bucket}/object1%00v2`]);
+            expect(restartedScan.exitCode).toBe(0);
+            expect(restartedScan.status.objectsScanned).toBe(3);
         });
 
         it('should resume from a --from-url key with URL-encoded characters', async () => {
