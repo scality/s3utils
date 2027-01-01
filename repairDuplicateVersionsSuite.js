@@ -120,6 +120,10 @@ function fetchObjectMetadata(objectUrl, cb) {
     if (!objectUrl.startsWith('s3://')) {
         return cb(new Error(`malformed object URL ${objectUrl}: must start with "s3://"`));
     }
+    if (objectUrl.includes('%00')) {
+        // raw versioned key, as logged by older versions of metadataScan.js
+        return cb(new Error(`malformed object URL ${objectUrl}: version ID must be passed as "?versionId="`));
+    }
     const bucketAndObject = objectUrl.slice(5);
     const url = `${useHttps ? 'https' : 'http'}://${OBJECT_REPAIR_BUCKETD_HOSTPORT}/default/bucket/${bucketAndObject}`;
     return httpRequest('GET', url, { agent: bucketdAgent }, (err, res) => {
@@ -163,23 +167,23 @@ function putObjectMetadata(objectUrl, objMD, cb) {
  * master key and the versioned key if they hold the same version.
  *
  * @param {string} objectUrl - URL the metadata was read from, as
- * "s3://bucket/object[%00versionId]"
+ * "s3://bucket/object[?versionId=versionId]"
  * @param {object} md - metadata of the object version
  * @return {string} - URL for putObjectMetadata()
  */
 function getVersionURL(objectUrl, md) {
-    const [masterUrl, versionId] = objectUrl.split('%00');
+    const [masterUrl, versionId] = objectUrl.split('?versionId=');
     if (versionId === undefined) {
         // master key: null versions have no versioned key
         return md.versionId
             ? `${masterUrl}?versionId=${encodeURIComponent(md.versionId)}&isNull=${Boolean(md.isNull)}`
             : masterUrl;
     }
-    if (versionId === '') {
-        return `${masterUrl}?versionId=null`;
+    if (versionId === 'null') {
+        return objectUrl;
     }
     // even if it is a null version, it is not moved to the null key
-    return `${masterUrl}?versionId=${versionId}&isNull=false`;
+    return `${objectUrl}&isNull=false`;
 }
 
 function genSproxydKey(fromKey) {

@@ -12,10 +12,12 @@ const {
     bucketdHostport,
     uniqueBucketName,
     createBucketWithObjects,
+    putRawEntries,
     deleteBucket,
     getBucketRaftSession,
 } = require('../utils/BucketdSetup');
 const FakeSproxyd = require('../utils/FakeSproxyd');
+const getObjectURL = require('../../MetadataScan/getObjectURL');
 
 jest.setTimeout(60000);
 
@@ -110,11 +112,19 @@ describe('metadataScan', () => {
 
     /**
      * Create a bucket with objects, deleted after the test
+     *
+     * @param {object} objects - see createBucketWithObjects()
+     * @param {object} [options] - see createBucket(): without a
+     * "vFormat" option, the format is the default one of the
+     * environment. Note that in v0 format, getting a PHD master key
+     * returns 404, and makes repd repair it, deleting it if there is
+     * no version left.
+     * @return {Promise<string>} - bucket name
      */
-    async function setupBucket(objects) {
+    async function setupBucket(objects, options) {
         const bucket = uniqueBucketName('metadatascan');
         createdBuckets.push(bucket);
-        await createBucketWithObjects(bucket, objects);
+        await createBucketWithObjects(bucket, objects, options);
         return bucket;
     }
 
@@ -178,6 +188,15 @@ describe('metadataScan', () => {
             const promise = runScan(['--buckets', 'bucket1,bucket2', '--from-url', 's3://bucket3/key']);
             await expect(promise).rejects.toThrow(UsageError);
             await expect(promise).rejects.toThrow('FROM_URL bucket bucket3 is not in BUCKETS');
+        });
+
+        it.each([
+            ['a version ID', 's3://bucket1/key?versionId=v1'],
+            ['a raw versioned key', 's3://bucket1/key%00v1'],
+        ])('should reject with a UsageError when --from-url has %s', async (_, fromUrl) => {
+            const promise = runScan(['--buckets', 'bucket1', '--from-url', fromUrl]);
+            await expect(promise).rejects.toThrow(UsageError);
+            await expect(promise).rejects.toThrow('FROM_URL must be the URL of an object, without version ID');
         });
     });
 
@@ -482,6 +501,27 @@ describe('metadataScan', () => {
             });
         });
 
+        it('should warn about buckets not in the v0 versioning key format', async () => {
+            const [key1, key2] = newSproxydKeys(2);
+            const v0Bucket = await setupBucket({ obj: objectMD([key1]) }, { vFormat: 'v0' });
+            const v1Bucket = await setupBucket({ obj: objectMD([key2]) }, { vFormat: 'v1' });
+
+            const { status, exitCode, logs } = await runScan(['--buckets', `${v0Bucket},${v1Bucket}`]);
+
+            expect(exitCode).toBe(0);
+            expect(status).toMatchObject({
+                objectsScanned: 2,
+                objectsErrors: 0,
+            });
+            expect(logs.filter(entry => entry.level === 'warn')).toEqual([
+                {
+                    level: 'warn',
+                    message: 'bucket not in v0 versioning key format: noncurrent versions are not scanned',
+                    data: { bucket: v1Bucket, vFormat: 'v1' },
+                },
+            ]);
+        });
+
         it('should detect sproxyd keys shared by multiple objects', async () => {
             const [sharedKey, otherKey] = newSproxydKeys(2);
             const bucket = await setupBucket({
@@ -548,7 +588,7 @@ describe('metadataScan', () => {
             expect(stubLogs.map(entry => entry.data)).toEqual([
                 { objectUrl: `s3://${bucket}/stub`, versionId: '99999999999999999999RG001  ' },
                 {
-                    objectUrl: `s3://${bucket}/stub%0099999999999999999999RG001%20%20`,
+                    objectUrl: `s3://${bucket}/stub?versionId=99999999999999999999RG001%20%20`,
                     versionId: '99999999999999999999RG001  ',
                 },
             ]);
@@ -622,19 +662,22 @@ describe('metadataScan', () => {
             const bigObjectKeys = newSproxydKeys(200);
             const bigObjectMD = `${JSON.stringify(mpuObjectMD(bigObjectKeys, { versionId: 'v1' }))}\n`;
             expect(bigObjectMD.length).toBeGreaterThanOrEqual(TRIM_METADATA_MIN_BLOB_SIZE);
-            const bucket = await setupBucket({
-                'trailing-newline': `${JSON.stringify(objectMD([key1]))}\n`,
-                // the versioned key is skipped as already processed
-                // as the master key, but still checked as a stored
-                // entry of its own
-                'versioned': `${JSON.stringify(objectMD([key2], { versionId: 'v1' }))}\r\n`,
-                'versioned\0v1': `${JSON.stringify(objectMD([key2], { versionId: 'v1' }))} `,
-                // reported once, whether from the listing entry or
-                // from the fetched metadata if trimmed from the listing
-                'big-mpu': bigObjectMD,
-                'big-mpu\0v1': bigObjectMD,
-                'regular': objectMD([key3]),
-            });
+            const bucket = await setupBucket(
+                {
+                    'trailing-newline': `${JSON.stringify(objectMD([key1]))}\n`,
+                    // the versioned key is skipped as already processed
+                    // as the master key, but still checked as a stored
+                    // entry of its own
+                    'versioned': `${JSON.stringify(objectMD([key2], { versionId: 'v1' }))}\r\n`,
+                    'versioned\0v1': `${JSON.stringify(objectMD([key2], { versionId: 'v1' }))} `,
+                    // reported once, whether from the listing entry or
+                    // from the fetched metadata if trimmed from the listing
+                    'big-mpu': bigObjectMD,
+                    'big-mpu\0v1': bigObjectMD,
+                    'regular': objectMD([key3]),
+                },
+                { vFormat: 'v0' },
+            );
 
             const { status, exitCode, logs } = await runScan(['--buckets', bucket, '--check-missing-sproxyd-keys']);
 
@@ -651,9 +694,9 @@ describe('metadataScan', () => {
                 [
                     `s3://${bucket}/trailing-newline`,
                     `s3://${bucket}/versioned`,
-                    `s3://${bucket}/versioned%00v1`,
+                    `s3://${bucket}/versioned?versionId=v1`,
                     `s3://${bucket}/big-mpu`,
-                    `s3://${bucket}/big-mpu%00v1`,
+                    `s3://${bucket}/big-mpu?versionId=v1`,
                 ].sort(),
             );
             // objects with trailing whitespace had their sproxyd keys checked
@@ -725,7 +768,7 @@ describe('metadataScan', () => {
                 {
                     objectUrl: `s3://${bucket}/versioned`,
                     firstVersionId: 'v2',
-                    versionedKeyUrl: `s3://${bucket}/versioned%00v2`,
+                    versionedKeyUrl: `s3://${bucket}/versioned?versionId=v2`,
                 },
             ]);
         });
@@ -733,14 +776,17 @@ describe('metadataScan', () => {
         it('should detect a duplicate "versionId" field in fetched master key metadata', async () => {
             const noLocationMD = objectMD(newSproxydKeys(1), { versionId: 'v1' });
             delete noLocationMD.location;
-            const bucket = await setupBucket({
-                // fetched as its location may have been trimmed from
-                // the listing, and reported once
-                'no-location': JSON.stringify(noLocationMD).replace(/}$/, ',"versionId":"v2"}'),
-                // skipped, as the first version ID is kept before
-                // fetching the metadata of the master key
-                'no-location\0v1': noLocationMD,
-            });
+            const bucket = await setupBucket(
+                {
+                    // fetched as its location may have been trimmed from
+                    // the listing, and reported once
+                    'no-location': JSON.stringify(noLocationMD).replace(/}$/, ',"versionId":"v2"}'),
+                    // skipped, as the first version ID is kept before
+                    // fetching the metadata of the master key
+                    'no-location\0v1': noLocationMD,
+                },
+                { vFormat: 'v0' },
+            );
 
             const { status, exitCode, logs } = await runScan(['--buckets', bucket]);
 
@@ -758,7 +804,7 @@ describe('metadataScan', () => {
                 {
                     objectUrl: `s3://${bucket}/no-location`,
                     firstVersionId: 'v1',
-                    versionedKeyUrl: `s3://${bucket}/no-location%00v1`,
+                    versionedKeyUrl: `s3://${bucket}/no-location?versionId=v1`,
                 },
             ]);
         });
@@ -816,21 +862,24 @@ describe('metadataScan', () => {
             });
         });
 
-        it('should give the same results when listing one key at a time', async () => {
+        // with a limit of 1, each master key is listed alone; with a
+        // limit of 2, master keys ending a listing page are listed
+        // again in the next page, and must only be processed once
+        it.each([1, 2])('should give the same results when listing %i key(s) at a time', async listingLimit => {
             const [key1, key2, key3, key4] = newSproxydKeys(4);
             const bucket = await setupBucket({
                 'object1': objectMD([key1]),
                 'object2': objectMD([key2]),
                 // duplicate key of object1, found in a later listing page
                 'object3': objectMD([key3, key1]),
-                // the versioned key matching the master key is listed
-                // in the next page, and must still be skipped
+                // the versioned key matching the master key may be
+                // listed in the next page, and must still be skipped
                 'versioned': objectMD([key4], { versionId: 'v1' }),
                 'versioned\0v1': objectMD([key4], { versionId: 'v1' }),
             });
 
             const defaultScan = await runScan(['--buckets', bucket]);
-            const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', '1']);
+            const pagedScan = await runScan(['--buckets', bucket, '--listing-limit', `${listingLimit}`]);
 
             expect(pagedScan.exitCode).toBe(102);
             expect(pagedScan.status).toMatchObject({
@@ -894,6 +943,44 @@ describe('metadataScan', () => {
             // "c" in bucket2, then all 3 objects of bucket3
             expect(status.objectsScanned).toBe(4);
             expect(getScannedBuckets(logs)).toEqual([bucket2, bucket3]);
+        });
+
+        it('should resume after all versions of the --from-url object', async () => {
+            const [key1, key2, key3] = newSproxydKeys(3);
+            const bucket = await setupBucket(
+                {
+                    'object1': objectMD([key1], { versionId: 'v1' }),
+                    'object1\0v1': objectMD([key1], { versionId: 'v1' }),
+                    'object1\0v2': objectMD([key2], { versionId: 'v2' }),
+                    'object2': objectMD([key3], { versionId: 'v3' }),
+                    'object2\0v3': objectMD([key3], { versionId: 'v3' }),
+                },
+                { vFormat: 'v0' },
+            );
+
+            const resumedScan = await runScan(['--buckets', bucket, '--from-url', `s3://${bucket}/object1`]);
+            expect(resumedScan.exitCode).toBe(0);
+            expect(resumedScan.status.objectsScanned).toBe(1);
+        });
+
+        it('should resume from a --from-url key with URL-encoded characters', async () => {
+            const bucket = await setupBucket({
+                'dir$1/a': objectMD(newSproxydKeys(1)),
+                'dir$1/b': objectMD(newSproxydKeys(1)),
+                'dir$1/c': objectMD(newSproxydKeys(1)),
+            });
+
+            const { status, exitCode } = await runScan([
+                '--buckets',
+                bucket,
+                '--from-url',
+                // as logged by the scan
+                getObjectURL(bucket, 'dir$1/b'),
+            ]);
+
+            expect(exitCode).toBe(0);
+            // "dir$1/c"
+            expect(status.objectsScanned).toBe(1);
         });
 
         it('should skip buckets that do not exist', async () => {
@@ -1246,16 +1333,19 @@ describe('metadataScan', () => {
     });
 
     describe('--keys-from-stdin', () => {
-        it('should scan the objects given as input', async () => {
-            const [key1, key2] = newSproxydKeys(2);
-            const bucket = await setupBucket({
-                'object': objectMD([key1]),
-                'versioned\0v1': objectMD([key2], { versionId: 'v1' }),
+        it.each(['v0', 'v1'])('should scan the objects given as input from a %s bucket', async vFormat => {
+            const [key1, key2, key3] = newSproxydKeys(3);
+            const bucket = await setupBucket({ object: objectMD([key1]) }, { vFormat });
+            const versionPrefix = vFormat === 'v1' ? '\x7fV' : '';
+            await putRawEntries(bucket, {
+                [`${versionPrefix}versioned\0v1`]: objectMD([key2], { versionId: 'v1' }),
+                [`${versionPrefix}versioned\0`]: objectMD([key3], { versionId: 'v2', isNull: true, isNull2: true }),
             });
             const stdin = Readable.from(
                 [
                     { bucket, key: 'object' },
                     { bucket, key: 'versioned\0v1' },
+                    { bucket, key: 'versioned\0' },
                     { bucket, key: 'does-not-exist' },
                     { key: 'object' },
                 ].map(item => `${JSON.stringify(item)}\n`),
@@ -1265,8 +1355,8 @@ describe('metadataScan', () => {
 
             expect(exitCode).toBe(103);
             expect(status).toMatchObject({
-                // object, versioned\0v1 and does-not-exist
-                objectsScanned: 3,
+                // object, versioned\0v1, versioned\0 and does-not-exist
+                objectsScanned: 4,
                 objectsErrors: 1,
             });
             const fetchErrorLogs = findLogs(logs, 'error fetching object metadata');

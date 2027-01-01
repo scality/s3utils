@@ -10,17 +10,21 @@ const { jsutil, versioning } = require('arsenal');
 const { Logger } = require('werelogs');
 
 const getObjectURL = require('./MetadataScan/getObjectURL');
-const getBucketdURL = require('./MetadataScan/getBucketdURL');
+const { BucketReader, BucketDeletedError } = require('./MetadataScan/BucketReader');
+const { parseKey, formatKey } = require('./MetadataScan/versionedKeys');
 const FindDuplicateSproxydKeys = require('./MetadataScan/FindDuplicateSproxydKeys');
 const validateLocations = require('./MetadataScan/validateLocations');
 const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = require('./MetadataScan/parseMetadata');
 const getJSON = require('./MetadataScan/getJSON');
 const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
+const ObjectLister = require('./MetadataScan/ObjectLister');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
 const BlockDigestsStorage = require('./CompareRaftMembers/BlockDigestsStorage');
 const AbortedError = require('./utils/AbortedError');
 const httpRequest = require('./utils/httpRequest');
 const { isHelpRequested } = require('./utils/parseOptions');
+
+const { BucketVersioningKeyFormat } = versioning.VersioningConstants;
 
 // To check duplicate sproxyd keys while coping with out-of-order
 // checks due to concurrency as well as duplicate keys straddling
@@ -146,6 +150,12 @@ results as seen by the leader, for the purpose of finding
 discrepancies between raft members, that can be caused by bugs like
 S3C-5739.
 
+The versioning key format of each scanned bucket is fetched from the
+admin API of the leader of its raft session, at the address reported
+by bucketd. Like the listing, it is retried on errors, and the scan
+fails if all attempts fail. Buckets not in the v0 format are listed
+without their noncurrent versions, which are then not scanned.
+
 Usage:
     node metadataScan.js [OPTIONS]
 
@@ -220,20 +230,21 @@ function createScanContext(config, log, stdin, signal) {
     const httpAgent = new httpArsn.Agent({
         keepAlive: true,
     });
+    // options passed to httpRequest()
+    const requestOptions = { agent: httpAgent, signal };
     const ctx = {
         config,
         log,
         stdin,
         signal,
         httpAgent,
-        // options passed to httpRequest()
-        requestOptions: { agent: httpAgent, signal },
+        requestOptions,
+        bucketReader: new BucketReader(config.bucketdHostport, requestOptions, config.listingLimit),
         status: createScanStatus(config),
         remainingBuckets: config.buckets || [],
         sproxydAlias: undefined,
-        // used to skip versions that have already been processed as master key
-        lastMasterKey: undefined,
-        lastMasterVersionId: undefined,
+        // state of the bucket in progress, see createBucketState()
+        bucketState: undefined,
         // helper to detect duplicate sproxyd keys
         findDuplicateSproxydKeys: undefined,
         // digests stream, to create block digests from a stream of key/value pairs
@@ -253,6 +264,20 @@ function createScanContext(config, log, stdin, signal) {
         });
     }
     return ctx;
+}
+
+/**
+ * Create the state of a bucket scan, reset at the start of each bucket
+ *
+ * @return {object} - bucket state, stored in ctx.bucketState
+ */
+function createBucketState() {
+    return {
+        // versioning key format of the bucket, see fetchBucketVFormat()
+        vFormat: undefined,
+        // lists the keys of the bucket, see listBucketKeys()
+        lister: undefined,
+    };
 }
 
 /**
@@ -281,7 +306,11 @@ function setupFromUrl(ctx, fromUrl) {
     }
     ctx.remainingBuckets = ctx.remainingBuckets.slice(bucketIndex);
     const encodedKey = trimmed.slice(bucket.length + 1);
-    ctx.status.KeyMarker = decodeURI(encodedKey);
+    // older versions logged version IDs after a "%00" separator
+    if (encodedKey.includes('?') || encodedKey.includes('%00')) {
+        throw new UsageError('FROM_URL must be the URL of an object, without version ID');
+    }
+    ctx.status.KeyMarker = decodeURIComponent(encodedKey);
 }
 
 /**
@@ -399,32 +428,6 @@ function raftSessionsToBuckets(ctx, cb) {
 }
 
 /**
- * Fetch the raw metadata blob of an object from bucketd
- *
- * @param {object} ctx - scan context
- * @param {string} bucket - bucket name
- * @param {string} objectKey - object key, may be a versioned key
- * @param {function} cb - callback(err, value): value is the metadata
- * blob as stored, not parsed, as it may not be valid JSON
- * @return {undefined}
- */
-function fetchObjectMetadata(ctx, bucket, objectKey, cb) {
-    const url = getBucketdURL(ctx.config.bucketdHostport, {
-        Bucket: bucket,
-        Key: objectKey,
-    });
-    httpRequest('GET', url, ctx.requestOptions, (err, res) => {
-        if (err) {
-            return cb(err);
-        }
-        if (res.statusCode !== 200) {
-            return cb(new Error(`GET ${url} returned status ${res.statusCode}`));
-        }
-        return cb(null, res.body);
-    });
-}
-
-/**
  * Report an object version whose metadata could not be parsed as a
  * JSON object, counted as scanned and as having truncated or
  * malformed metadata
@@ -495,19 +498,19 @@ function keepFirstVersionId(value, md) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {string} key - master key
+ * @param {object} entry - object version, as { objectKey, versionId }
  * @param {string} value - metadata blob
  * @param {object} md - parsed metadata, updated with the first
  * version ID if there are several
  * @return {undefined}
  */
-function reportDupVersionIds(ctx, bucket, key, value, md) {
+function reportDupVersionIds(ctx, bucket, entry, value, md) {
     const versionIds = keepFirstVersionId(value, md);
     if (versionIds.length > 1) {
         ctx.log.error('object master metadata with duplicate "versionId" field found', {
-            objectUrl: getObjectURL(bucket, key),
+            objectUrl: getObjectURL(bucket, entry.objectKey, entry.versionId),
             firstVersionId: versionIds[0],
-            versionedKeyUrl: getObjectURL(bucket, `${key}\0${versionIds[0]}`),
+            versionedKeyUrl: getObjectURL(bucket, entry.objectKey, versionIds[0]),
         });
         ctx.status.objectsWithDupVersionIds += 1;
     }
@@ -524,7 +527,7 @@ function reportDupVersionIds(ctx, bucket, key, value, md) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {string} key - object key, may be a versioned key
+ * @param {object} entry - object version, as { objectKey, versionId }
  * @param {string} value - metadata blob, a valid JSON object
  * @param {object} md - parsed metadata, as returned by parseMetadata(),
  * updated with the first version ID of a master key if there are several
@@ -533,8 +536,8 @@ function reportDupVersionIds(ctx, bucket, key, value, md) {
  * master key, the version ID cannot then be known: its versioned key,
  * if any, is scanned on its own
  */
-function checkMetadata(ctx, bucket, key, value, md) {
-    const objectUrl = getObjectURL(bucket, key);
+function checkMetadata(ctx, bucket, entry, value, md) {
+    const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
     reportTrailingWhitespace(ctx, objectUrl, value);
     if (value === '{}') {
         ctx.log.error('object with empty metadata found', {
@@ -553,8 +556,8 @@ function checkMetadata(ctx, bucket, key, value, md) {
         ctx.status.objectsWithInfiniteVersionIdStub += 1;
         return false;
     }
-    if (!key.includes('\0')) {
-        reportDupVersionIds(ctx, bucket, key, value, md);
+    if (entry.versionId === undefined) {
+        reportDupVersionIds(ctx, bucket, entry, value, md);
     }
     return true;
 }
@@ -568,16 +571,16 @@ function checkMetadata(ctx, bucket, key, value, md) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {string} key - object key, may be a versioned key
+ * @param {object} entry - object version, as { objectKey, versionId }
  * @param {function} cb - callback(err, md): err is only an
  * AbortedError; md is the parsed metadata, unset if it could not be
  * fetched, is invalid or is not to be checked further, see
  * checkMetadata()
  * @return {undefined}
  */
-function fetchAndCheckMetadata(ctx, bucket, key, cb) {
-    const objectUrl = getObjectURL(bucket, key);
-    fetchObjectMetadata(ctx, bucket, key, (err, value) => {
+function fetchAndCheckMetadata(ctx, bucket, entry, cb) {
+    const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
+    ctx.bucketReader.getObjectMetadata(bucket, entry, (err, value) => {
         if (err instanceof AbortedError) {
             return cb(err);
         }
@@ -596,7 +599,7 @@ function fetchAndCheckMetadata(ctx, bucket, key, cb) {
             return cb();
         }
         const { md } = parseResult;
-        if (!checkMetadata(ctx, bucket, key, value, md)) {
+        if (!checkMetadata(ctx, bucket, entry, value, md)) {
             return cb();
         }
         return cb(null, md);
@@ -775,19 +778,19 @@ function mayHaveTrimmedLocation(md) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {string} itemKey - object key, may be a versioned key
+ * @param {object} entry - object version, as { objectKey, versionId }
  * @param {function} cb - callback(err, locations): err is only an
  * AbortedError; locations is the locations array of the object, unset
  * if its metadata could not be fetched or is invalid, or if its
  * locations are not to be checked, see getDataCheck()
  * @return {undefined}
  */
-function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
-    fetchAndCheckMetadata(ctx, bucket, itemKey, (err, md) => {
+function fetchAndCheckObject(ctx, bucket, entry, cb) {
+    fetchAndCheckMetadata(ctx, bucket, entry, (err, md) => {
         if (err || !md) {
             return cb(err);
         }
-        const objectUrl = getObjectURL(bucket, itemKey);
+        const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
         if (getDataCheck(ctx, objectUrl, md) !== 'locations') {
             return cb();
         }
@@ -801,181 +804,284 @@ function fetchAndCheckObject(ctx, bucket, itemKey, cb) {
     });
 }
 
-function listBucketIter(ctx, bucket, cb) {
-    const { config, status, digestsStream } = ctx;
-    const url = getBucketdURL(config.bucketdHostport, {
-        Bucket: bucket,
-        MaxKeys: config.listingLimit,
-        KeyMarker: status.KeyMarker,
-    });
-    getJSON(ctx.requestOptions, url, (err, resp) => {
-        if (err) {
-            if (err.statusCode === 404) {
-                // the bucket was deleted during scan, so we continue to next bucket
-                status.bucketsDeleted += 1;
-                return cb(null, false);
+/**
+ * Get the range of keys to list to resume a scan
+ *
+ * @param {string} keyMarker - key of the last object scanned with all
+ * its versions, empty to scan the whole bucket
+ * @return {object} - range, see ObjectLister
+ */
+function getResumeRange(keyMarker) {
+    if (!keyMarker) {
+        return {};
+    }
+    // first possible key after the versioned keys of the object
+    return { gte: `${keyMarker}\x01` };
+}
+
+/**
+ * Parse the metadata of a listed object key and check it, reporting the
+ * issues found
+ *
+ * Entries whose location may have been trimmed are only parsed: they
+ * are to be checked from their fetched metadata, so that issues are
+ * reported once.
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} entry - listing entry, see BucketReader.listEntries()
+ * @return {object|null} - parsed metadata, or null if the entry is not
+ * to be checked further
+ */
+function parseListedEntry(ctx, bucket, entry) {
+    const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
+    const parseResult = parseMetadata(entry.value);
+    if (parseResult.error) {
+        reportMetadataParseError(ctx, objectUrl, entry.value, parseResult);
+        ctx.findDuplicateSproxydKeys.skipVersion();
+        return null;
+    }
+    const { md } = parseResult;
+    if (!mayHaveTrimmedLocation(md) && !checkMetadata(ctx, bucket, entry, entry.value, md)) {
+        ctx.findDuplicateSproxydKeys.skipVersion();
+        return null;
+    }
+    return md;
+}
+
+/**
+ * Check the data of a listed object version, from its fetched metadata
+ * if its location may have been trimmed
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} entry - listing entry, see BucketReader.listEntries()
+ * @param {object} md - parsed metadata of the entry
+ * @param {string} digestKey - key of the version in the listing digests
+ * @param {function} cb - callback(err, digestEntry): err is only an
+ * AbortedError, digestEntry is the { key, value } entry to add to the
+ * listing digests, if any
+ * @return {undefined}
+ */
+function checkListedVersion(ctx, bucket, entry, md, digestKey, cb) {
+    if (mayHaveTrimmedLocation(md)) {
+        return fetchAndCheckObject(ctx, bucket, entry, (err, location) => {
+            if (err) {
+                return cb(err);
             }
+            if (location && ctx.digestsStream) {
+                // thanks to preservation of JS object attribute
+                // order, we can attach the locations array and
+                // reconstruct the metadata blob to match what is
+                // stored in the DB on disk. This is needed for
+                // the block digests to have a chance to match.
+                const fullMdBlob = JSON.stringify(Object.assign(md, { location }));
+                return cb(null, { key: digestKey, value: fullMdBlob });
+            }
+            // if there was an error fetching locations, just ignore the entry
+            return cb();
+        });
+    }
+
+    const objectUrl = getObjectURL(bucket, entry.objectKey, entry.versionId);
+    switch (getDataCheck(ctx, objectUrl, md)) {
+    case 'skip':
+        ctx.findDuplicateSproxydKeys.skipVersion();
+        return cb();
+    case 'empty':
+        ctx.findDuplicateSproxydKeys.skipVersion();
+        // empty objects should be included in the digest
+        return cb(null, { key: digestKey, value: entry.value });
+    default:
+        // "locations": checked below
+        break;
+    }
+
+    return checkSproxydKeys(ctx, objectUrl, md.location, err => {
+        if (err) {
             return cb(err);
         }
-        const { Contents, IsTruncated } = resp;
-
-        return async.mapLimit(
-            Contents,
-            config.workers,
-            (item, itemDone) => {
-                if (item.key.startsWith(versioning.VersioningConstants.DbPrefixes.Replay)) {
-                    return itemDone();
-                }
-                const vidSepPos = item.key.lastIndexOf('\0');
-                const objectUrl = getObjectURL(bucket, item.key);
-                let digestKey = item.key;
-
-                const parseResult = parseMetadata(item.value);
-                if (parseResult.error) {
-                    reportMetadataParseError(ctx, objectUrl, item.value, parseResult);
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    return itemDone();
-                }
-                const { md } = parseResult;
-                // listing entries whose location may have been trimmed
-                // are checked from their fetched metadata, so that
-                // issues are reported once. Their version ID is still
-                // used to skip versioned keys, as fetching is
-                // asynchronous.
-                const fetchFullMetadata = mayHaveTrimmedLocation(md);
-                if (!fetchFullMetadata && !checkMetadata(ctx, bucket, item.key, item.value, md)) {
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    return itemDone();
-                }
-                if (vidSepPos === -1) {
-                    if (fetchFullMetadata) {
-                        // duplicate "versionId" fields are reported from
-                        // the fetched metadata
-                        keepFirstVersionId(item.value, md);
-                    }
-                    ctx.lastMasterKey = item.key;
-                    ctx.lastMasterVersionId = md.versionId;
-                    if (md.versionId) {
-                        digestKey = `${item.key}\0${md.versionId}`;
-                    }
-                } else {
-                    const masterKey = item.key.slice(0, vidSepPos);
-                    if (masterKey === ctx.lastMasterKey && md.versionId === ctx.lastMasterVersionId) {
-                        // we have already processed this versioned key as
-                        // the master key, so skip it
-                        ctx.findDuplicateSproxydKeys.skipVersion();
-                        // its stored metadata is still to be checked,
-                        // if not done above from the listing entry
-                        if (fetchFullMetadata) {
-                            return fetchAndCheckMetadata(ctx, bucket, item.key, checkErr => itemDone(checkErr));
-                        }
-                        return itemDone();
-                    }
-                }
-
-                if (fetchFullMetadata) {
-                    return fetchAndCheckObject(ctx, bucket, item.key, (checkErr, location) => {
-                        if (checkErr) {
-                            return itemDone(checkErr);
-                        }
-                        if (location && digestsStream) {
-                            // thanks to preservation of JS object attribute
-                            // order, we can attach the locations array and
-                            // reconstruct the metadata blob to match what is
-                            // stored in the DB on disk. This is needed for
-                            // the block digests to have a chance to match.
-                            const fullMdBlob = JSON.stringify(Object.assign(md, { location }));
-                            return itemDone(null, { key: digestKey, value: fullMdBlob });
-                        }
-                        // if there was an error fetching locations, just ignore the entry
-                        return itemDone();
-                    });
-                }
-
-                switch (getDataCheck(ctx, objectUrl, md)) {
-                case 'skip':
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    return itemDone();
-                case 'empty':
-                    ctx.findDuplicateSproxydKeys.skipVersion();
-                    // empty objects should be included in the digest,
-                    // hence returning their metadata to the map results
-                    return itemDone(null, { key: digestKey, value: item.value });
-                default:
-                    // "locations": checked below
-                    break;
-                }
-
-                return checkSproxydKeys(ctx, objectUrl, md.location, checkErr => {
-                    if (checkErr) {
-                        return itemDone(checkErr);
-                    }
-                    return itemDone(null, { key: digestKey, value: item.value });
-                });
-            },
-            (itemsErr, items) => {
-                if (itemsErr) {
-                    // only an AbortedError is passed here
-                    return cb(itemsErr);
-                }
-                if (ctx.digestsError) {
-                    return cb(ctx.digestsError);
-                }
-                if (IsTruncated) {
-                    status.KeyMarker = Contents[Contents.length - 1].key;
-                }
-                if (digestsStream) {
-                    items.forEach(item => {
-                        if (item) {
-                            const { key, value } = item;
-                            digestsStream.write({ key: `${bucket}/${key}`, value });
-                        }
-                    });
-                }
-                if (digestsStream && digestsStream.writableNeedDrain) {
-                    // 'close' instead of 'drain' if the digests output failed
-                    return waitForEvent(ctx, digestsStream, ['drain', 'close'],
-                        drainErr => cb(drainErr || ctx.digestsError, IsTruncated));
-                }
-                return cb(null, IsTruncated);
-            },
-        );
+        return cb(null, { key: digestKey, value: entry.value });
     });
+}
+
+/**
+ * Check a listed master key
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} object - object of the key, see ObjectLister:
+ * "masterInfo" is set to { versionId }, for processVersionedKey()
+ * @param {function} cb - see checkListedVersion()
+ * @return {undefined}
+ */
+function processMasterKey(ctx, bucket, object, cb) {
+    const { objectKey, master } = object;
+    const md = parseListedEntry(ctx, bucket, master);
+    if (!md) {
+        return cb();
+    }
+    if (mayHaveTrimmedLocation(md)) {
+        // duplicate "versionId" fields are reported from the fetched
+        // metadata
+        keepFirstVersionId(master.value, md);
+    }
+    // set before any asynchronous call, as versioned keys are compared
+    // with it
+    // eslint-disable-next-line no-param-reassign
+    object.masterInfo = { versionId: md.versionId };
+    return checkListedVersion(ctx, bucket, master, md, formatKey(objectKey, md.versionId || undefined), cb);
+}
+
+/**
+ * Check a listed versioned key, or only its metadata if it is the same
+ * version as the master key
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} object - object of the key, with its master key already
+ * processed
+ * @param {object} entry - listing entry, see BucketReader.listEntries()
+ * @param {function} cb - see checkListedVersion()
+ * @return {undefined}
+ */
+function processVersionedKey(ctx, bucket, object, entry, cb) {
+    const md = parseListedEntry(ctx, bucket, entry);
+    if (!md) {
+        return cb();
+    }
+    if (object.masterInfo && md.versionId === object.masterInfo.versionId) {
+        // its data is already checked from the master key, so skip it
+        ctx.findDuplicateSproxydKeys.skipVersion();
+        // its stored metadata is still to be checked, if not done above
+        // from the listing entry
+        if (mayHaveTrimmedLocation(md)) {
+            return fetchAndCheckMetadata(ctx, bucket, entry, err => cb(err));
+        }
+        return cb();
+    }
+    return checkListedVersion(ctx, bucket, entry, md, formatKey(entry.objectKey, entry.versionId), cb);
+}
+
+function listBucketIter(ctx, bucket, cb) {
+    const { config, status, digestsStream } = ctx;
+    const { lister } = ctx.bucketState;
+    lister.next((err, page) => {
+        if (err) {
+            return cb(err);
+        }
+        const { chunks, isTruncated } = page;
+        const tasks = [];
+        for (const { object, versions, isFirst } of chunks) {
+            const { master, nullKey } = object;
+            // tasks start in listing order, so the master key is always
+            // parsed before the versioned keys
+            if (isFirst && master) {
+                tasks.push(done => processMasterKey(ctx, bucket, object, done));
+            }
+            if (isFirst && nullKey) {
+                tasks.push(done => processVersionedKey(ctx, bucket, object, nullKey, done));
+            }
+            for (const entry of versions) {
+                tasks.push(done => processVersionedKey(ctx, bucket, object, entry, done));
+            }
+        }
+
+        return async.parallelLimit(tasks, config.workers, (tasksErr, digestEntries) => {
+            if (tasksErr) {
+                // only an AbortedError is passed here
+                return cb(tasksErr);
+            }
+            if (ctx.digestsError) {
+                return cb(ctx.digestsError);
+            }
+            for (const { object, isLast } of chunks) {
+                if (isLast && isTruncated) {
+                    status.KeyMarker = object.objectKey;
+                }
+            }
+            if (digestsStream) {
+                digestEntries.forEach(entry => {
+                    if (entry) {
+                        const { key, value } = entry;
+                        digestsStream.write({ key: `${bucket}/${key}`, value });
+                    }
+                });
+            }
+            if (digestsStream && digestsStream.writableNeedDrain) {
+                // 'close' instead of 'drain' if the digests output failed
+                return waitForEvent(ctx, digestsStream, ['drain', 'close'],
+                    drainErr => cb(drainErr || ctx.digestsError, isTruncated));
+            }
+            return cb(null, isTruncated);
+        });
+    });
+}
+
+/**
+ * Fetch the versioning key format of a bucket into ctx.bucketState,
+ * warning about buckets not in the v0 format, whose noncurrent versions
+ * are not listed
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {function} cb - callback(err): see BucketReader.getVFormat()
+ * @return {undefined}
+ */
+function fetchBucketVFormat(ctx, bucket, cb) {
+    ctx.bucketReader.getVFormat(bucket, (err, vFormat) => {
+        if (err) {
+            return cb(err);
+        }
+        ctx.bucketState.vFormat = vFormat;
+        if (vFormat !== BucketVersioningKeyFormat.v0) {
+            ctx.log.warn('bucket not in v0 versioning key format: noncurrent versions are not scanned', {
+                bucket,
+                vFormat,
+            });
+        }
+        return cb();
+    });
+}
+
+function listBucketKeys(ctx, bucket, cb) {
+    ctx.bucketState.lister = new ObjectLister(ctx.bucketReader, bucket, {
+        vFormat: ctx.bucketState.vFormat,
+        range: getResumeRange(ctx.status.KeyMarker),
+    });
+    async.doWhilst(
+        done => listBucketIter(ctx, bucket, done),
+        async isTruncated => isTruncated,
+        err => cb(err),
+    );
 }
 
 function listBucket(ctx, bucket, cb) {
     ctx.status.bucketInProgress = bucket;
 
+    ctx.bucketState = createBucketState();
     ctx.findDuplicateSproxydKeys = new FindDuplicateSproxydKeys(DUPLICATE_KEYS_WINDOW_SIZE);
 
     logProgress(ctx, 'start scanning bucket');
-    async.doWhilst(
-        done =>
-            async.retry(
-                {
-                    times: 100,
-                    interval: 5000,
-                    errorFilter: err => !(err instanceof AbortedError) && err !== ctx.digestsError,
-                },
-                _done => listBucketIter(ctx, bucket, _done),
-                done,
-            ),
-        async IsTruncated => IsTruncated,
-        err => {
-            if (err instanceof AbortedError) {
-                // keep the scan position in the status, as the
-                // last status logged when stopping the scan
-                return cb(err);
-            }
-            ctx.status.bucketInProgress = null;
-            ctx.status.KeyMarker = '';
-            if (ctx.digestsStream) {
-                // flush the digests stream to output the last bucket block
-                ctx.digestsStream.flush();
-            }
+    async.series([done => fetchBucketVFormat(ctx, bucket, done), done => listBucketKeys(ctx, bucket, done)], err => {
+        if (err instanceof AbortedError) {
+            // keep the scan position in the status, as the
+            // last status logged when stopping the scan
             return cb(err);
-        },
-    );
+        }
+        if (err instanceof BucketDeletedError) {
+            // the bucket does not exist or was deleted during scan, so
+            // we continue to next bucket
+            ctx.status.bucketsDeleted += 1;
+        }
+        ctx.status.bucketInProgress = null;
+        ctx.status.KeyMarker = '';
+        if (ctx.digestsStream) {
+            // flush the digests stream to output the last bucket block
+            ctx.digestsStream.flush();
+        }
+        return cb(err instanceof BucketDeletedError ? null : err);
+    });
 }
 
 function consumeStdin(ctx, cb) {
@@ -1008,7 +1114,7 @@ function consumeStdin(ctx, cb) {
             if (nParallel === config.workers) {
                 itemStream.pause();
             }
-            return fetchAndCheckObject(ctx, item.bucket, item.key, err => {
+            return fetchAndCheckObject(ctx, item.bucket, parseKey(item.key), err => {
                 if (err) {
                     // only an AbortedError is passed here, the abort
                     // signal listener has already stopped the stream

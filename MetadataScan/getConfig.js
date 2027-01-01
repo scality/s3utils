@@ -60,7 +60,9 @@ const OPTIONS = {
         default: false,
     },
     fromUrl: {
-        description: 'URL from which to resume scanning ("s3://bucket[/key]")',
+        description:
+            'URL from which to resume scanning ("s3://bucket[/key]"), as logged by a previous scan: ' +
+            'the scan resumes after this object and all its versions',
         type: 'string',
         default: undefined,
     },

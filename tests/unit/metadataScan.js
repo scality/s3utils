@@ -10,23 +10,39 @@ describe('metadataScan', () => {
         expect(getObjectURL('foobucket')).toEqual('s3://foobucket');
         expect(getObjectURL('foobucket', 'fooobject'))
             .toEqual('s3://foobucket/fooobject');
+        expect(getObjectURL('foobucket', 'foo?', 'v1  RG'))
+            .toEqual('s3://foobucket/foo%3F?versionId=v1%20%20RG');
     });
 
     test('getBucketdURL', () => {
         expect(getBucketdURL('bucketd:9000', {
-            Bucket: 'bucket',
-            Key: 'key',
+            bucket: 'bucket',
+            key: 'key',
         })).toEqual('http://bucketd:9000/default/bucket/bucket/key');
         expect(getBucketdURL('bucketd:9000', {
-            Bucket: 'bucket',
-            Key: 'key&$@=;:+ ,?\u0000/bar',
+            bucket: 'bucket',
+            key: 'key&$@=;:+ ,?\u0000/bar',
         })).toEqual('http://bucketd:9000/default/bucket/bucket/key%26%24%40%3D%3B%3A%2B%20%2C%3F%00%2Fbar');
         expect(getBucketdURL('bucketd:9000', {
-            Bucket: 'bucket',
-            MaxKeys: 1000,
-            KeyMarker: 'key&$@=;:+ ,?\u0000/bar',
+            bucket: 'bucket',
+            maxKeys: 1000,
+            marker: 'key&$@=;:+ ,?\u0000/bar',
         })).toEqual('http://bucketd:9000/default/bucket/bucket?maxKeys=1000'
                     + '&marker=key%26%24%40%3D%3B%3A%2B%20%2C%3F%00%2Fbar');
+        expect(getBucketdURL('bucketd:9000', {
+            bucket: 'bucket',
+            listingType: 'Basic',
+            maxKeys: 1000,
+            gt: '\x7fVkey\0v1',
+            lt: '\x7fW',
+        })).toEqual('http://bucketd:9000/default/bucket/bucket?listingType=Basic&maxKeys=1000'
+                    + '&gt=%7FVkey%00v1&lt=%7FW');
+        expect(getBucketdURL('bucketd:9000', {
+            bucket: 'bucket',
+            key: 'foo/bar',
+            versionId: '99999999999999999999RG001  ',
+        })).toEqual('http://bucketd:9000/default/bucket/bucket/foo%2Fbar'
+                    + '?versionId=99999999999999999999RG001%20%20');
     });
 
     test('FindDuplicateSproxydKeys', () => {

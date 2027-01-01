@@ -457,6 +457,12 @@ results as seen by the leader, for the purpose of finding
 discrepancies between raft members, that can be caused by bugs like
 S3C-5739.
 
+The versioning key format of each scanned bucket is fetched from the
+admin API of the leader of its raft session, at the address reported
+by bucketd. Like the listing, it is retried on errors, and the scan
+fails if all attempts fail. Buckets not in the v0 format are listed
+without their noncurrent versions, which are then not scanned.
+
 **Note**: this script was previously named
 `verifyBucketSproxydKeys.js`, which is kept as a symbolic link to
 `metadataScan.js` for backward compatibility. The check for existence
@@ -500,7 +506,8 @@ Options:
       {"bucket":"bucketname","key":"objectkey\0objectversion"} - if
       "\0objectversion" is not present, it checks the master key
   --from-url <value>, FROM_URL=<value>
-      URL from which to resume scanning ("s3://bucket[/key]")
+      URL from which to resume scanning ("s3://bucket[/key]"), as logged by a
+      previous scan: the scan resumes after this object and all its versions
   --workers <number>, WORKERS=<number>
       concurrency value for sproxyd requests (default: 100)
   --[no-]verbose, VERBOSE=<bool>
@@ -662,9 +669,9 @@ Logged fields:
   connection error, error fetching the metadata from bucketd). They
   may be transient: re-check these objects
 
-* **url**: current URL `s3://bucket[/object]` for the current listing
-  iteration, can be used to resume a scan from this point passing
-  FROM_URL environment variable.
+* **url**: URL `s3://bucket[/object]` of the last object scanned with
+  all its versions, can be used to resume a scan from the next object
+  passing FROM_URL environment variable.
 
 Example:
 
@@ -673,6 +680,22 @@ Example:
 "haveMissingKeys":2,"haveDupKeys":0,"url":"s3://some-bucket/object1234","level":"info",
 "message":"progress update","hostname":"e923ec732b42","pid":67}
 ```
+
+### Warnings
+
+```
+bucket not in v0 versioning key format: noncurrent versions are not scanned
+```
+
+This message is reported once per bucket whose versioning key format
+is not v0, e.g. v1: such buckets are listed without their noncurrent
+versions, so only their latest version is scanned.
+
+Logged fields:
+
+- **bucket**: bucket name
+
+- **vFormat**: versioning key format of the bucket, e.g. `v1`
 
 ### Issue reports
 
@@ -687,7 +710,7 @@ object in case multiple sproxyd keys are missing.
 Logged fields:
 
 * **objectUrl**: URL of the affected object version:
-    `s3://bucket/object[%00UrlEncodedVersionId]`
+    `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 * **sproxydKey**: sproxyd key that is missing
 
@@ -705,7 +728,7 @@ same object in case multiple sproxyd keys are unreadable.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **sproxydKey**: sproxyd key that is unreadable
 
@@ -735,7 +758,7 @@ counted in **errors**.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **sproxydKey**: sproxyd key that could not be checked
 
@@ -755,7 +778,7 @@ stdin that do not exist.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **error**: error, as `{ "message": "..." }`
 
@@ -776,7 +799,7 @@ key is scanned on its own.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **metadataSize**: size in bytes of the metadata blob
 
@@ -812,7 +835,7 @@ otherwise skipped as already processed with the master key.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 ```
 duplicate sproxyd key found
@@ -829,11 +852,11 @@ Logged fields:
 
 * **objectUrl**: URL of the first affected object version with an
     sproxyd key shared with the second affected object:
-    `s3://bucket/object[%00UrlEncodedVersionId]`
+    `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 * **objectUrl2**: URL of the second affected object version with an
     sproxyd key shared with the first affected object:
-    `s3://bucket/object[%00UrlEncodedVersionId]`
+    `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 * **sproxydKey**: sproxyd key that is duplicated between the two
     object versions
@@ -899,7 +922,7 @@ Other versions of the same object are scanned normally.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **versionId**: the infinite version ID found in the metadata
 
@@ -915,7 +938,7 @@ checked.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 ```
 object with invalid content-length found
@@ -928,7 +951,7 @@ handled as a missing content-length.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **contentLength**: value of the "content-length" attribute
 
@@ -943,7 +966,7 @@ empty array. It is counted in **haveBrokenMetadata**.
 Logged fields:
 
 - **objectUrl**: URL of the affected object version:
-  `s3://bucket/object[%00UrlEncodedVersionId]`
+  `s3://bucket/object[?versionId=UrlEncodedVersionId]`
 
 - **locations**: value of the location attribute, if any
 
@@ -964,7 +987,7 @@ Logged fields:
 - **firstVersionId**: first version ID found in the metadata
 
 - **versionedKeyUrl**: URL of the versioned key matching the first
-  version ID: `s3://bucket/object%00UrlEncodedVersionId`
+  version ID: `s3://bucket/object?versionId=UrlEncodedVersionId`
 
 # Compare follower's databases against leader view
 

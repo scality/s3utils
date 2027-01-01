@@ -4,6 +4,7 @@ const { MultiMap, BoundedMap } = require('./DuplicateKeysWindow');
 const { repairObject } = require('../repairDuplicateVersionsSuite');
 const { ProxyLoggerCreator } = require('./Logging');
 const getObjectURL = require('../MetadataScan/getObjectURL');
+const { parseKey } = require('../MetadataScan/versionedKeys');
 const { env } = require('./env');
 
 const log = new ProxyLoggerCreator(new Logger('ObjectRepair:SproxydKeysSubscribers'));
@@ -55,7 +56,10 @@ class DuplicateSproxydKeyFoundHandler {
         params.context.sproxydKeys.set(params.sproxydKey, newerVersionKey);
 
         const [objectUrl, objectUrl2] = [olderVersionKey, newerVersionKey]
-            .map(objectKey => this._getObjectURL(params.bucket, objectKey));
+            .map(key => {
+                const { objectKey, versionId } = parseKey(key);
+                return this._getObjectURL(params.bucket, objectKey, versionId);
+            });
 
         const objInfo = {
             objectUrl,

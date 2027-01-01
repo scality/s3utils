@@ -189,14 +189,14 @@ function repairDiffEntry(diffEntry, cb) {
         key,
     } = parseDiffKey(diffEntry[0] ? diffEntry[0].key : diffEntry[1].key);
     const keyBucketdURL = getBucketdURL(BUCKETD_HOSTPORT, {
-        Bucket: bucket,
-        Key: key,
+        bucket,
+        key,
     });
     const vidSepPos = key.lastIndexOf(VID_SEP);
     const isVersionedKey = vidSepPos !== -1;
     const masterKeyBucketdURL = isVersionedKey && getBucketdURL(BUCKETD_HOSTPORT, {
-        Bucket: bucket,
-        Key: key.slice(0, vidSepPos),
+        bucket,
+        key: key.slice(0, vidSepPos),
     });
 
     async.waterfall(
