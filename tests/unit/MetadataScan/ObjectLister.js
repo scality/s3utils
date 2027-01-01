@@ -92,6 +92,7 @@ describe('ObjectLister', () => {
                 // the first chunk has a version if the object has any
                 const { versions } = OBJECTS[objects.length];
                 expect(keys.versions.length > 0).toBe(versions.length > 0);
+                expect(chunk.object.latestVersionId).toBe(versions[0]);
                 objects.push({ ...keys, isLast });
             } else {
                 expect(chunk.object).toBe(previousObject);

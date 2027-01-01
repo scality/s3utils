@@ -18,6 +18,7 @@ const { parseMetadata, hasTrailingWhitespace, isInfiniteVersionIdStub } = requir
 const getJSON = require('./MetadataScan/getJSON');
 const { getConfig, OPTIONS_USAGE } = require('./MetadataScan/getConfig');
 const ObjectLister = require('./MetadataScan/ObjectLister');
+const { getMasterInfo, updateHasMasterVersion, findObjectIssues } = require('./MetadataScan/objectState');
 const BlockDigestsStream = require('./CompareRaftMembers/BlockDigestsStream');
 const BlockDigestsStorage = require('./CompareRaftMembers/BlockDigestsStorage');
 const AbortedError = require('./utils/AbortedError');
@@ -94,6 +95,36 @@ const SCAN_ISSUES = [
         description: 'objects with broken metadata (missing or invalid content-length, or invalid location array)',
     },
     {
+        counter: 'objectsWithVersionWithoutMaster',
+        logField: 'haveVersionWithoutMaster',
+        exitCode: 112,
+        description: 'objects with versioned keys but no master key',
+    },
+    {
+        counter: 'objectsWithMasterWithoutVersion',
+        logField: 'haveMasterWithoutVersion',
+        exitCode: 113,
+        description: 'objects with a master key but no versioned key of its version',
+    },
+    {
+        counter: 'objectsWithMasterNotLatest',
+        logField: 'haveMasterNotLatest',
+        exitCode: 114,
+        description: 'objects with a master key not of their latest version',
+    },
+    {
+        counter: 'objectsWithNullMasterAndNullKey',
+        logField: 'haveNullMasterAndNullKey',
+        exitCode: 115,
+        description: 'objects with a master key of a null version and a null key',
+    },
+    {
+        counter: 'objectsWithNonVersionedMasterAndVersions',
+        logField: 'haveNonVersionedMasterAndVersions',
+        exitCode: 116,
+        description: 'objects with a non-versioned master key and versioned keys',
+    },
+    {
         counter: 'objectsWithDupVersionIds',
         logField: 'haveDupVersionIds',
         exitCode: 107,
@@ -137,9 +168,16 @@ that:
    added by a manual edit of the metadata
 5. object metadata does not only hold an "infinite" version ID and
    "isNull", e.g. {"versionId":"99999999999999999999RG001  ","isNull":true}
+6. objects with versioned keys have a master key
+7. master keys of versions that are not null versions have a versioned
+   key of their version ID, which is the latest version of the object,
+   and master keys of null versions are of the latest version
+8. master keys of null versions have no null key, as an object has at
+   most one null version
+9. master keys with no "versionId" have no versioned key nor null key
 
 It can help to identify objects affected by one of S3C-2731, S3C-3778
-(1), S3C-5987 (2), S3C-11340 (3) or S3C-9356 (5).
+(1), S3C-5987 (2), S3C-11340 (3), S3C-9356 (5) or S3C-9699 (6, 7).
 
 With --check-missing-sproxyd-keys, it also verifies that all sproxyd
 keys referenced by objects exist on the RING, which can help to
@@ -245,6 +283,9 @@ function createScanContext(config, log, stdin, signal) {
         sproxydAlias: undefined,
         // state of the bucket in progress, see createBucketState()
         bucketState: undefined,
+        // number of null versions found stored both in a master key
+        // and in a versioned key, only reported at the end of the scan
+        nullVersionsWithVersionedKey: 0,
         // helper to detect duplicate sproxyd keys
         findDuplicateSproxydKeys: undefined,
         // digests stream, to create block digests from a stream of key/value pairs
@@ -805,6 +846,35 @@ function fetchAndCheckObject(ctx, bucket, entry, cb) {
 }
 
 /**
+ * Check the consistency between the keys of an object, once all its
+ * entries are processed, reporting the issues found
+ *
+ * @param {object} ctx - scan context
+ * @param {string} bucket - bucket name
+ * @param {object} state - object state, see objectState.js
+ * @return {undefined}
+ */
+function checkObjectKeys(ctx, bucket, state) {
+    const { config, log, status } = ctx;
+    const { objectKey, masterInfo, hasMasterVersion } = state;
+    // the latest null version is normally only stored in the master
+    // key, reported at the end of the scan
+    if (masterInfo && masterInfo.isNull && !masterInfo.isPHD && hasMasterVersion) {
+        ctx.nullVersionsWithVersionedKey += 1;
+        if (config.verbose) {
+            log.warn('null version stored both in master and versioned key found', {
+                objectUrl: getObjectURL(bucket, objectKey),
+                versionedKeyUrl: getObjectURL(bucket, objectKey, masterInfo.versionId),
+            });
+        }
+    }
+    for (const { counter, message, data } of findObjectIssues(bucket, state)) {
+        log.error(message, data);
+        status[counter] += 1;
+    }
+}
+
+/**
  * Get the range of keys to list to resume a scan
  *
  * @param {string} keyMarker - key of the last object scanned with all
@@ -910,8 +980,8 @@ function checkListedVersion(ctx, bucket, entry, md, digestKey, cb) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {object} object - object of the key, see ObjectLister:
- * "masterInfo" is set to { versionId }, for processVersionedKey()
+ * @param {object} object - listed object, see objectState.js, updated
+ * with the attributes of its master key
  * @param {function} cb - see checkListedVersion()
  * @return {undefined}
  */
@@ -929,7 +999,7 @@ function processMasterKey(ctx, bucket, object, cb) {
     // set before any asynchronous call, as versioned keys are compared
     // with it
     // eslint-disable-next-line no-param-reassign
-    object.masterInfo = { versionId: md.versionId };
+    object.masterInfo = getMasterInfo(md);
     return checkListedVersion(ctx, bucket, master, md, formatKey(objectKey, md.versionId || undefined), cb);
 }
 
@@ -939,8 +1009,8 @@ function processMasterKey(ctx, bucket, object, cb) {
  *
  * @param {object} ctx - scan context
  * @param {string} bucket - bucket name
- * @param {object} object - object of the key, with its master key already
- * processed
+ * @param {object} object - object of the key, see objectState.js, with
+ * its master key already processed
  * @param {object} entry - listing entry, see BucketReader.listEntries()
  * @param {function} cb - see checkListedVersion()
  * @return {undefined}
@@ -965,7 +1035,7 @@ function processVersionedKey(ctx, bucket, object, entry, cb) {
 
 function listBucketIter(ctx, bucket, cb) {
     const { config, status, digestsStream } = ctx;
-    const { lister } = ctx.bucketState;
+    const { lister, vFormat } = ctx.bucketState;
     lister.next((err, page) => {
         if (err) {
             return cb(err);
@@ -995,9 +1065,16 @@ function listBucketIter(ctx, bucket, cb) {
             if (ctx.digestsError) {
                 return cb(ctx.digestsError);
             }
-            for (const { object, isLast } of chunks) {
-                if (isLast && isTruncated) {
-                    status.KeyMarker = object.objectKey;
+            for (const { object, versions, isLast } of chunks) {
+                updateHasMasterVersion(object, versions);
+                if (isLast) {
+                    // versioned keys are only listed in v0 format
+                    if (vFormat === BucketVersioningKeyFormat.v0) {
+                        checkObjectKeys(ctx, bucket, object);
+                    }
+                    if (isTruncated) {
+                        status.KeyMarker = object.objectKey;
+                    }
                 }
             }
             if (digestsStream) {
@@ -1222,6 +1299,12 @@ function main(ctx, cb) {
                 logProgress(ctx, 'last status');
                 return cb(err);
             }
+            if (ctx.nullVersionsWithVersionedKey > 0) {
+                ctx.log.warn('null versions stored both in master and versioned keys found', {
+                    count: ctx.nullVersionsWithVersionedKey,
+                    ...(config.verbose ? {} : { hint: 'run with --verbose to log each of them' }),
+                });
+            }
             logProgress(ctx, 'completed scan');
             return cb(null, getExitCode(ctx.status));
         }),
@@ -1363,7 +1446,7 @@ if (require.main === module) {
             // is logged before exiting
             abortController.abort(new AbortedError(`interrupted by signal ${signal}`));
             // shell convention, to tell an interrupted scan from a
-            // completed one (0 or 101-111) and from a failed one (1)
+            // completed one (0 or 101-116) and from a failed one (1)
             process.exit(128 + os.constants.signals[signal]);
         });
     }

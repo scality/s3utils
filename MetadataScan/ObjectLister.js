@@ -19,6 +19,8 @@
  * - objectKey {string}: object key
  * - master {object} [optional]: entry of the master key
  * - nullKey {object} [optional]: entry of the null key
+ * - latestVersionId {string} [optional]: version ID of the most recent
+ *   version, other than the null key
  *
  * Entries are those of BucketReader.listEntries().
  */
@@ -84,6 +86,7 @@ class ObjectLister {
                 object.nullKey = entry;
             } else {
                 versions.push(entry);
+                object.latestVersionId = object.latestVersionId || versionId;
             }
         }
         if (!isTruncated) {
